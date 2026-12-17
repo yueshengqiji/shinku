@@ -130,12 +130,104 @@ def test_actual_qq_query_delivery_is_short_and_once(tmp_path):
                       envelopes=[envelope], answer_evidence=AnswerEvidence('state', 'unverified', False, 1, 1))
         reply = bridge._express_query_result(turn('你和执行助手使用什么联网搜索？'), 'fallback', **kwargs)
         assert reply.sent and reply.final_text == writer.text
-        assert len(sent) == 1 and len(writer.calls) == 1
+        assert len(sent) == 2 and len(writer.calls) == 1
+        assert ''.join(part.text for msg in sent for part in msg.segments if part.kind == 'text') == writer.text
         again = bridge._express_query_result(turn('你和执行助手使用什么联网搜索？'), 'fallback', **kwargs)
-        assert again.delivery_status == 'suppressed' and len(sent) == 1
+        assert again.delivery_status == 'suppressed' and len(sent) == 2
         assert executor.calls == [] and tool.calls == 0 and chat.calls == []
         assert not executor_service.coordinator.list()
         assert context['agent_query_result']['verification']['accepted'] is False
     finally:
         executor_service.coordinator.shutdown(wait=True)
         executor_service.task_store.close()
+
+
+@pytest.mark.parametrize(("tools", "sources", "expected"), [
+    (["private_web_search", "private_web_search"], 0, "搜了 2 次"),
+    (["private_web_search", "private_browser_open"], 1, "搜了 1 次，也读到了来源正文"),
+    (["private_browser_open"], 1, "读到了来源正文"),
+])
+def test_public_query_polish_failure_reports_only_receipt_progress(host, tools, sources, expected, monkeypatch):
+    from shinku.agent_runtime.results import export_query_result
+    from shinku.conversation import AnswerEvidence
+    source = export_query_result(scope=SCOPE, request="查一下合成资料", route="public_query", status="partial",
+        operation_id="fixture-group-read", completion={"accepted": False, "answer_evidence": AnswerEvidence("public", "unverified", False,
+                    len(tools), sources).as_dict()},
+        calls=[{"id": str(i), "name": tool, "status": "ok"} for i, tool in enumerate(tools)])
+    writer = Writer()
+    monkeypatch.setattr(writer, "call_expression_json", lambda **kwargs: ModelReply(None, failure_reason="expression_json_invalid"))
+    record = prepare(selective(host, writer), source)
+    assert record["status"] == "fallback" and expected in record["text"]
+    assert ("还没有核实到来源正文" in record["text"]) == (sources == 0)
+    assert record["canonical_result"] == source
+
+
+def test_public_query_fallback_counts_only_distinct_successful_executor_receipts():
+    from shinku.result_expression.selective import fallback_text
+    ok = {"tool": "private_web_search", "source": "executor_receipt", "invocation_id": "a", "execution_status": "ok"}
+    source = {"route": "public_query", "verification": {"source": "completion_verifier", "answer_evidence":
+        {"kind": "public", "query_count": 8, "source_count": 0}}, "evidence":
+        [ok, ok, {**ok, "invocation_id": "b", "execution_status": "error"},
+         {**ok, "invocation_id": "c", "source": "model"}, {**ok, "invocation_id": ""}]}
+    assert "搜了 1 次" in fallback_text(source)
+    for changes in ({"route": "perception"}, {"verification": {}}, {"evidence": []}):
+        assert "搜了" not in fallback_text({**source, **changes})
+
+
+@pytest.mark.parametrize("variant", ["valid", "tampered", "private", "revoked"])
+def test_only_verified_public_answer_survives_expression_failure(host, variant):
+    from shinku.agent_runtime.results import export_query_result
+    from shinku.conversation.models import AnswerEvidence, text_digest
+    text = "合成规范将这两个域名保留给文档示例。\nhttps://docs.example/guide"
+    if variant == "private":
+        text += " PERSONA_PROMPT_PRIVATE_SENTINEL"
+    bound = AnswerEvidence("public", "verified", True, 1, 1, text_digest(text))
+    source = export_query_result(scope=SCOPE, request="示例域名有什么用途？", route="public_query",
+        status="completed", completion={"accepted": True, "answer_evidence": bound.as_dict()},
+        operation_id="fixture-verified-page", verified_answer=(text, bound),
+        calls=[{"id": "read", "name": "private_browser_open", "status": "ok"}])
+    if variant == "tampered":
+        source["verified_answer"]["text"] += "可以注册。"
+        source = seal_result({k: v for k, v in source.items() if k != "result_hash"})
+    writer = Writer(fail=True)
+    result = prepare(selective(host, writer), source, guard=lambda: "responses_disabled" if variant == "revoked" else "")
+    if variant == "revoked":
+        assert result["status"] == "discarded" and not writer.calls
+    else:
+        assert result["status"] == "fallback" and len(writer.calls) == 1
+        assert (result["text"] == text) == (variant == "valid")
+        assert "PRIVATE_SENTINEL" not in result["text"] and "可以注册" not in result["text"]
+
+
+@pytest.mark.parametrize("reason", ["public_query_unbound_source", "public_query_answer_unverified", "lightweight_public_query_fast_track"])
+def test_unverified_search_progress_never_becomes_a_polished_guess(host, reason):
+    from shinku.agent_runtime.results import export_query_result
+    from shinku.conversation import AnswerEvidence
+    source = export_query_result(scope=SCOPE, request="查一下合成编号", route="public_query", status="partial",
+        reason=reason, operation_id="fixture-unbound-page", calls=[{"id": "search", "name": "private_web_search",
+        "status": "ok"}], completion={"accepted": False, "answer_evidence":
+        AnswerEvidence("public", "unverified", False, 1, 0).as_dict()})
+    writer = Writer("这个编号多半是编造的。")
+    record = prepare(selective(host, writer), source)
+    assert not writer.calls and record["status"] == "fallback"
+    assert "搜了 1 次" in record["text"] and "编造" not in record["text"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_polish_cannot_reverse_verified_page_read_even_with_valid_json(host, reverse):
+    from shinku.agent_runtime.results import export_query_result
+    from shinku.conversation.models import AnswerEvidence, text_digest
+    text = "文档里可以使用这两个示例域名。\nhttps://docs.example/guide"
+    evidence = AnswerEvidence("public", "verified", True, 1, 1, text_digest(text))
+    source = export_query_result(scope=SCOPE, request="这两个域名有什么用？", route="public_query",
+        status="completed", operation_id="verified-public-format", verified_answer=(text, evidence),
+        completion={"accepted": True, "answer_evidence": evidence.as_dict()},
+        calls=[{"id": "read", "name": "private_browser_open", "status": "ok"}])
+    writer = Writer("我没读到网页，请重新发给我。" if reverse else text.replace("\n", "\n\n"))
+    record = prepare(selective(host, writer), source)
+    assert len(writer.calls) == 1
+    if reverse:
+        assert record["status"] == "fallback" and record["text"] == text
+        assert record["check"]["reason"] == "expression_verified_answer_changed"
+    else:
+        assert record["status"] == "ready" and record["text"] == writer.text

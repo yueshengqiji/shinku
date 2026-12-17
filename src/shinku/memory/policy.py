@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import os
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from collections.abc import Mapping
 
 from .lifecycle_policy import LifecyclePolicy
 from .projection.contracts import ProjectionPolicy
+from .configuration import boolean_value
 
 __all__ = ["MemoryPolicy"]
 
@@ -29,7 +30,7 @@ def _flag(env: Mapping[str, str], key: str, default: bool) -> bool:
     raw = str(env.get(key, "") or "").strip().lower()
     if not raw:
         return default
-    return raw in {"1", "true", "yes", "on"}
+    return boolean_value(raw, error=f"invalid_memory_flag:{key}")
 
 
 def _float_value(env: Mapping[str, str], key: str, default: float, *, minimum: float, maximum: float) -> float:
@@ -121,6 +122,17 @@ class MemoryPolicy:
     workbench_max_entries: int = 128
     lifecycle: LifecyclePolicy = field(default_factory=LifecyclePolicy)
     projection: ProjectionPolicy = field(default_factory=ProjectionPolicy)
+
+    def __post_init__(self) -> None:
+        # 直接构造也必须遵守开关类型，避免字符串 "false" 按 Python 真值启动功能。
+        # 数值限幅等旧兼容规则仍由 from_environment 持有，本批不改变它们。
+        for item in fields(self):
+            if isinstance(item.default, bool) and not isinstance(getattr(self, item.name), bool):
+                raise ValueError(f"invalid_memory_flag:{item.name}")
+        if not isinstance(self.projection, ProjectionPolicy):
+            raise ValueError("invalid_memory_policy:projection")
+        if not isinstance(self.lifecycle, LifecyclePolicy):
+            raise ValueError("invalid_memory_policy:lifecycle")
 
     @classmethod
     def from_environment(cls, environ: Mapping[str, str] | None = None) -> "MemoryPolicy":

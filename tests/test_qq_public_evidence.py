@@ -112,22 +112,64 @@ def test_complete_goal_and_failed_delivery_are_independent():
     assert len(reader.calls) == 1 and sent
 
 
-def test_second_search_requires_offtopic_evidence_and_keeps_original_scope_in_prompt():
-    runtime = Runtime(call(), call("private_web_search", {"query": "烟台 2026-10-04 天气", "provider": "duckduckgo"}))
+def test_model_can_search_again_without_a_relevance_review():
+    runtime = Runtime(call(), call("private_web_search", {"query": "烟台 2026-10-04 天气", "provider": "duckduckgo"}),
+                      final("还没有读到天气来源。", "partial"))
     host, search, _ = bridge(runtime)
     reply = host.handle_turn(turn())
-    assert len(search.calls) == 1 and reply.reason == "public_query_search_not_justified"
-    assert len(runtime.calls) == 3 and runtime.calls[-1]["native_tools"] is None
-    assert json.loads(runtime.calls[-1]["user_prompt"])["original_request"] == "今天烟台天气怎么样？"
+    assert len(search.calls) == 2 and reply.agent_status == "partial"
+    assert len(runtime.calls) == 3 and all("候选相关性复核" not in str(row) for row in runtime.calls)
+    assert all("今天烟台天气怎么样？" in row["user_prompt"] for row in runtime.calls[1:])
 
 
-def test_unavailable_search_allows_one_alternate_not_unlimited_queries():
+def test_model_chooses_when_to_stop_after_failed_searches():
     result = {"tool_type": "private_web_search", "followup_context": "blocked",
               "state_updates": {"results": [], "private_tool_error": True, "error_code": "search_provider_blocked"}}
     search = SourceTool("private_web_search", result)
     runtime = Runtime(call(), call("private_web_search", {"query": "烟台 天气", "provider": "duckduckgo"}),
-                      call("private_web_search", {"query": "烟台 当前天气"}))
+                      call("private_web_search", {"query": "烟台 当前天气"}), final("暂时查不到。", "failed"))
     host, _, _ = bridge(runtime, search=search)
     reply = host.handle_turn(turn())
-    assert len(search.calls) == 2 and reply.agent_status == "failed"
-    assert reply.reason == "public_query_search_not_justified"
+    assert len(search.calls) == 3 and reply.agent_status == "failed"
+    assert reply.reason == "public_query_no_successful_read" and not runtime.responses
+
+
+def test_repair_can_supply_actual_answer_without_a_status_label():
+    runtime, host, _, reader = pipeline(answer="已读完并回答")
+    runtime.answer_reviews = [{"verdict": "unsupported", "claims": []}]
+    runtime.answer_correction = {"kind": "final", "text": "烟台多云，18°C。"}
+    reply = host.handle_turn(turn())
+    assert reply.agent_status == "completed" and len(reader.calls) == 1
+    assert reply.final_text == "烟台多云，18°C。\nhttps://weather.example/source"
+    reviews = [json.loads(c["user_prompt"])["answer"] for c in runtime.calls
+               if "答案证据与覆盖复核" in "".join(c["system_extra_blocks"])]
+    assert len(reviews) == 2 and reviews[-1] == reply.final_text
+
+
+@pytest.mark.parametrize("variant", ["valid", "wrong_id", "negative", "invented", "mixed", "boolean", "unsupported"])
+def test_review_can_reference_only_present_answer_and_source_parts(variant):
+    runtime, host, _, reader = pipeline(answer="烟台多云，18°C。")
+
+    def vote(payload):
+        row = payload["read_sources"][0]
+        assert payload["source_parts"][row["id"]][0] == row["text"]
+        assert payload["answer_parts"][0] == "烟台多云，18°C。"
+        claim = {"answer_part": 0, "source_id": row["id"], "source_part": 0}
+        claim.update({"wrong_id": {"source_id": "unknown"}, "negative": {"answer_part": -1},
+                      "invented": {"source_part": 999}, "mixed": {"quote": "擅自改写"},
+                      "boolean": {"source_part": False}}.get(variant, {}))
+        return {"verdict": "unsupported" if variant == "unsupported" else "supported", "claims": [claim],
+                "coverage": [{"field": "原问题", "supported": True, "claim_indices": [0]}]}
+
+    runtime.answer_reviews = [vote]
+    reply = host.handle_turn(turn())
+    assert (reply.agent_status == "completed") == (variant == "valid")
+    assert len(reader.calls) == 1
+
+
+def test_numbered_parts_are_exact_bounded_excerpts():
+    from shinku.qq.public_query_review import _parts
+    text = "文" * 501 + "。\n" + " Alpha" * 85 + " at docs.example.org, test.\n到此为止。"
+    parts = _parts(text)
+    assert len(parts) > 3
+    assert all(part and part in text and len(part) <= 240 and len(part.split()) <= 25 for part in parts)

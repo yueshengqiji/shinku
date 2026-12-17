@@ -15,6 +15,7 @@ from shinku.agent_runtime.contracts import canonical_hash
 from shinku.llm.response_protocol import call_failure_metadata, note_call_failure, observe_response
 from shinku.phase_timing import observation_context, inherit_observation, phase_scope
 from shinku.llm.request_ledger import provider_call_context, bind_provider_calls
+from shinku.llm.request_ledger import provider_request_guard, bind_provider_request_guard
 from .facts import (EXPRESSION_RULES, NEUTRAL_RULES, PHRASES, check_candidate, check_neutral,
                     candidate_checks, fact_blocks, identity, neutral_checks, private_prose, template, validate_result)
 from .models import (EXPRESSION_RESPONSE_FAILURES, PARAGRAPH_REFERENCE_VERSION, ExpressionProfile, ModelReply)
@@ -65,6 +66,22 @@ def guard_reason(check_current):
         return "expression_current_state_unavailable"
 
 
+def _valid_query_failure_report(source, report, evidence):
+    if not isinstance(report, dict) or not isinstance(evidence, list) or not evidence:
+        return False
+    statuses = [row.get("execution_status") for row in evidence if isinstance(row, dict)]
+    if len(statuses) != len(evidence):
+        return False
+    if report.get("source") == "host_image_query_failure":
+        # 有成功工具回执时只允许按输入计数和已知失败原因重新构造的固定正文，草稿不能借此直发。
+        from shinku.agent_runtime.results import image_query_failure_report
+        expected = image_query_failure_report(source["execution"].get("reason"), report.get("model_image_count"))
+        return "ok" in statuses and report == expected and report.get("is_fact_evidence") is False
+    return (report.get("source") == "host_query_failure" and isinstance(report.get("text"), str)
+            and bool(report["text"].strip()) and len(report["text"]) <= 4000
+            and all(s in {"error", "failed", "blocked", "rejected", "timeout", "canceled"} for s in statuses))
+
+
 class ExpressionService:
     def __init__(self, archive, profile=None, *, material_resolver=None, material_validator=None):
         self.archive, self.profile = archive, profile or ExpressionProfile()
@@ -98,10 +115,12 @@ class ExpressionService:
         with self._active_lock:
             self._active += 1
         timing, provider = observation_context(), provider_call_context()
+        request_guard = provider_request_guard()
         def run():
             reply = None
-            # 只续接诊断。表达调用仍使用原独立预算和超时，线程超时也不自动重试。
-            with inherit_observation(timing), bind_provider_calls(*provider), phase_scope(
+            # 表达仍有独立任务预算和超时；可选插话的回合派发上限不能在线程中丢失。
+            with inherit_observation(timing), bind_provider_calls(*provider), \
+                    bind_provider_request_guard(request_guard), phase_scope(
                     'expression' if channel == 'expression' else 'expression_check'), observe_response() as observation:
                 phase = "service_call"
                 try:
@@ -146,7 +165,7 @@ class ExpressionService:
             return None, "expression_timeout"
         return box.get("value"), box.get("error", "")
 
-    def prepare(self, result, *, scope, check_current, recover_interrupted=False):
+    def prepare(self, result, *, scope, check_current, recover_interrupted=False, host_failure=False, host_progress=False):
         source = copy.deepcopy(result)
         try:
             error = validate_result(source, scope)
@@ -155,6 +174,25 @@ class ExpressionService:
         error = error or guard_reason(check_current)
         if error:
             return self._discard(error)
+        report = source.get("execution_report", {})
+        evidence = source.get("evidence")
+        if host_failure and (source.get("task_id") or source.get("route") != "public_query"
+                or source["execution"].get("status") != "failed" or source["verification"].get("accepted") is True
+                or not _valid_query_failure_report(source, report, evidence)):
+            return self._discard("expression_host_failure_invalid")
+        # 公开查询的部分读取只发布宿主封存的回执说明；模型草稿和已通过审核的答案走各自原流程。
+        from shinku.conversation.models import text_digest
+        reviewed_partial = (host_progress and isinstance(report, dict) and report.get("source") == "reviewed_partial_answer"
+            and isinstance(report.get("text"), str) and report.get("answer_sha256") == text_digest(report["text"]))
+        if host_progress and (source.get("task_id") or source.get("route") != "public_query"
+                or source["execution"].get("status") != "partial" or source["verification"].get("accepted") is not False
+                or not isinstance(report, dict)
+                or not (reviewed_partial or (report.get("source") == "host_query_progress" and
+                    source["execution"].get("reason") in {"public_query_review_time_insufficient", "public_query_time_budget_exhausted"}))
+                or report.get("is_fact_evidence") is not False or not isinstance(report.get("text"), str)
+                or not report["text"] or (not reviewed_partial and len(report["text"]) > 4000) or not isinstance(evidence, list)
+                or not any(isinstance(row, dict) and row.get("execution_status") == "ok" for row in evidence)):
+            return self._discard("expression_host_progress_invalid")
         key = canonical_hash(identity(source))
         binding_source = {**identity(source), "result_hash": source["result_hash"]}
         if self.profile.format_version == 2:
@@ -182,9 +220,23 @@ class ExpressionService:
             return self._discard("expression_configuration_changed", expression_id=key)
         if not owned:
             if recover_interrupted:
-                return self.archive.recover_interrupted(key, scope=scope)
+                return self.archive.recover_interrupted(key, scope=scope, style_prompt=self.profile.style_prompt)
             return record
         try:
+            if host_failure or host_progress:
+                reason = "public_query_host_progress" if host_progress else "public_query_host_failure"
+                if reviewed_partial:
+                    reason = "public_query_reviewed_partial"
+                # 宿主已按固定错误枚举生成说明，无须再调用表达模型。仍保留原归档、
+                # 作用域、结果身份、撤权和发送保留；此说明不产生事实/完成认证。
+                from .facts import presentation_data
+                text = presentation_data(report["text"], full=True)
+                current = guard_reason(check_current)
+                current = current or ("expression_private_context_leak" if private_prose([text], self.profile.style_prompt, full=True) else "")
+                return self.archive.finish(key, scope=scope, status="discarded" if current else "fallback",
+                    text="" if current else text, fallback_reason=current or reason,
+                    check={"accepted": False, "reason": current or reason, "mode": "host_progress" if host_progress else "host_failure"},
+                    candidate_hash="", candidate=None)
             if self.profile.content_policy == "selective":
                 # 原件先归档；自主表达不再恢复所有资料或建立逐项覆盖/二次模型审查。
                 from .selective import prepare
@@ -378,4 +430,7 @@ class ExpressionService:
             return False
 
     def record_delivery(self, record, *, scope, receipt):
+        if receipt.get("status") == "pending_local":
+            # 桌面正文尚未写到响应体；提前固化 uncertain 会吞掉随后到达的实际回执。
+            return record
         return self.archive.delivery(record["expression_id"], scope=scope, receipt=receipt)

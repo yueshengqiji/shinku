@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 import json
 import re
+import sqlite3
 
 from shinku.agent.loop import AgentDecision, AgentState
 from shinku.agent.budget import TaskBudgetExceeded
@@ -14,16 +15,32 @@ from shinku.agent.task_state import TaskContractError
 from shinku.agent_runtime.contracts import AgentBoundaryError, AgentSupplement, TaskHandle
 from shinku.llm.response_protocol import observe_response, response_failure_kind
 
+from shinku.tools.invocation import ToolInvocation
+from . import chat_reminders, journal_workflow
 from .dialogue_grounding import validate_dialogue_sources
+from .chat_intent import CHAT_INTENT_GUIDANCE
 from .action_promises import has_unstarted_action_promise, unstarted_action_reply
-from .query_grounding import QUERY_GUIDANCE, QUERY_REPAIR, QUERY_NOT_EXECUTED_REPLY, unverified_query_reason
+from .query_grounding import (
+    QUERY_GUIDANCE, QUERY_NOT_EXECUTED_REPLY, query_repair_prompt, retain_history_request, unverified_query_reason,
+)
+from . import terminal_image_read
+from .reply_models import QQAgentReply
 from .task_control_intent import requests_cancellation
-from .interaction_tools import TASK_TOOL_NAMES, audited_handlers, task_tool_specs, validate_interaction_response
-from .visual_selection import ambiguity_decision, failure_decision, request_selection, resolve_selection, selection_prompt
+from .interaction_tools import (
+    TASK_TOOL_NAMES,
+    SHINKU_JOURNAL_SPEC,
+    audited_handlers,
+    task_tool_specs,
+    validate_interaction_response,
+)
+from .visual_selection import (
+    TEXT_FALLBACK_GUIDANCE, ambiguity_decision, failure_decision, request_selection,
+    resolve_selection, resume_text_after_visual_failure, selection_prompt,
+)
 
 
 TASK_CHAT_GUIDANCE = (
-    "【聊天与任务接口】普通对话直接返回 JSON kind=final、text=完整自然正文；不要声称已执行外部操作。"
+    "【聊天与任务接口】普通对话直接回复正文；不要声称已执行外部操作。"
     "正式操作或多步任务只提交完整目标：使用 agent_task_submit，不填写底层工具、参数、首个调用、"
     "任务契约、授权、预算或完成字段。宿主保留当前原话与已确认的前文/图片/附件，摘要不能替代原始要求。"
     "host_task_materials只说明宿主已选中的资料描述，正文尚未读取、可用性尚须准入后核对；"
@@ -42,23 +59,27 @@ TASK_CHAT_GUIDANCE = (
 )
 
 TASK_RESPONSE_FORMAT = (
-    '只返回一个完整JSON对象，或一个原生工具调用。普通回复示例：'
-    '{"kind":"final","text":"完整自然正文"}。正式任务示例：'
-    '{"kind":"tool","tool_call":{"name":"agent_task_submit","arguments":{"goal":"用户的完整目标"}}}。'
-    '目标来自原请求，不推断额外授权。原生调用与正文JSON只能选一种，不附加说明或Markdown包装。'
+    '直接写给对方看的正文，可以使用链接或代码块。需要行动时使用本轮提供的原生工具，'
+    '不要把工具调用写在正文里；目标来自原请求，不推断额外授权。'
 )
 
 REPLY_ONLY_REPAIR = (
     "刚才返回的工具调用不属于当前允许的聊天接口，宿主已拒绝，工具没有执行。"
     "保持原始用户问题和已有证据不变，本次只生成自然文字答复或提出必要澄清。"
-    "只返回 kind=final 或 kind=wait 的 JSON，不调用任何工具，也不提交、恢复或修改任务。"
+    "直接写出答复，不调用任何工具，也不提交、恢复或修改任务。"
     "不要声称已搜索、读取、保存或完成任何尚未发生的操作；缺少资料时如实说明。"
 )
 
 FORMAT_REPAIR = (
     "刚才没有得到可用的完整答复，工具尚未执行。保留原始问题、资料和接口范围，"
-    "这次使用完整非流式响应。普通聊天返回完整 kind=final、text 正文；"
+    "这次使用完整非流式响应。普通聊天直接写出完整答复；"
     "确实需要当前已提供接口时仍按原规范选择，不增加授权、参数或完成声明。"
+)
+
+SINGLE_CALL_REPAIR = (
+    "刚才返回了多个工具调用，宿主全部拒绝，没有任何一个执行，也没有创建任务。"
+    "保留原始问题和本轮工具范围，重新决定下一步：最多选择一个已提供的合法接口，"
+    "不要同时提交多个调用；也可以直接自然答复或澄清。不能假定刚才已取得结果或完成操作。"
 )
 
 
@@ -69,12 +90,21 @@ def _response_blocks(parts, context):
     participation_rule, _ = prompt_blocks(context.get("qq_turn"), context)
     delegated = context.get('_agent_delegation_host') is not None
     guidance = TASK_CHAT_GUIDANCE
-    if delegated:
+    response_format = TASK_RESPONSE_FORMAT
+    if context.get("qq_guest_query_turn"):
+        from .daily_reads import GUEST_QUERY_GUIDANCE
+        guidance = GUEST_QUERY_GUIDANCE
+        response_format = "直接回复正文；需要查证时使用本轮提供的原生查询工具。"
+    elif delegated:
         from .delegation import DELEGATION_GUIDANCE
         guidance = DELEGATION_GUIDANCE
-    return [*dict.fromkeys(parts.system_extra_blocks), *([participation_rule] if participation_rule else []), *(
+    # 本地与委托模式共用理解引导，不能只在旧聊天分支说明材料解释的目标。
+    return [*dict.fromkeys(parts.system_extra_blocks), CHAT_INTENT_GUIDANCE, *([participation_rule] if participation_rule else []), *(
         [guidance] if guidance not in parts.system_extra_blocks else []),
-        TASK_RESPONSE_FORMAT, QUERY_GUIDANCE, *([basis] if basis else [])]
+        response_format, QUERY_GUIDANCE,
+        "仅询问本轮前台联网权限或额度时，直接选用下面这句宿主核定的答复，无需搜索。"
+        "若还要求查证具体对象，按原请求使用获准工具；权限说明不能代替执行或证明某网页可访问。\n"
+        + context["qq_public_query_capability_reply"], *([basis] if basis else [])]
 
 
 def _material_prompt(turn, context):
@@ -108,14 +138,55 @@ def _material_prompt(turn, context):
 def _offer(deps, context):
     allowed = deps.tool_names(context)
     enabled = deps.command_state.is_agent_enabled() and allowed != {deps.no_tools_for_non_master}
-    handlers = audited_handlers(deps.tool_host.registry.view(), deps.read_capabilities or {})
+    registered = deps.tool_host.registry.view()
+    handlers = audited_handlers(registered, deps.read_capabilities or {})
     policy = deps.read_policy() if deps.read_policy else None
+    turn = context.get("qq_turn") if isinstance(context, Mapping) else None
+    from shinku.agent.verification import SmartCompletionVerifier
+    from shinku.qq.turns import QQTurn
+    action_goal = False
+    if isinstance(turn, QQTurn):
+        primary_req = (
+            deps.model.primary_request(turn)
+            if hasattr(deps, "model") and hasattr(deps.model, "primary_request")
+            else getattr(turn, "combined_text", "")
+        )
+        action_goal = SmartCompletionVerifier.request_requires_action(primary_req)
+
+    audience = context.get("audience_context") if isinstance(context, Mapping) else None
+    is_master = bool(audience.get("is_master")) if isinstance(audience, Mapping) else (
+        deps.is_master_turn(turn) if hasattr(deps, "is_master_turn") and turn is not None else False
+    )
+
     # Offering an audited read still needs the current permission policy;
     # native schemas come from the audited host catalogue, never the handler.
-    specs = [value.capability.spec() for name, value in handlers.items() if name in allowed
-             and (policy is None or policy.accepts(name) and not policy.requires_approval(name))]
-    return task_tool_specs(delegated=context.get('_agent_delegation_host') is not None,
-                           workflows=context.get('_host_task_workflows')) + specs if enabled else []
+    # When user request requires action, read-only perception capabilities
+    # cannot be admitted by ObservationRoutePolicy, so do not offer them in chat.
+    specs = []
+    if not action_goal:
+        specs = [value.capability.spec() for name, value in handlers.items() if name in allowed
+                 and (policy is None or policy.accepts(name) and not policy.requires_approval(name))]
+    # 访客目录只返回本轮已审核的两种公开读取，不附带任务控制或日记入口。
+    if not is_master:
+        return specs if enabled else []
+    base_task_specs = task_tool_specs(delegated=context.get('_agent_delegation_host') is not None,
+                                      workflows=context.get('_host_task_workflows'))
+    journal_specs = []
+    # 授权决定可见工具，主模型结合当前请求及上下文选择写日记、查询或直接回复。
+    if registered.get("tool_shinku_journal") is not None and enabled and is_master:
+        if (journal_workflow.WRITE in allowed and policy and policy.accepts(journal_workflow.WRITE)
+                and not policy.requires_approval(journal_workflow.WRITE)):
+            journal_specs.append(SHINKU_JOURNAL_SPEC)
+        if ("memory_search" in handlers and getattr(registered["memory_search"], "model_retrieval", False)
+                and "memory_search" in allowed and policy
+                and policy.accepts("memory_search") and not policy.requires_approval("memory_search")):
+            journal_specs.append(journal_workflow.SPEC)
+
+    if getattr(turn, "conversation_type", None) == "desktop" and getattr(turn, "terminal_branches", None) is not None:
+        from shinku.terminal_branch_protocol import SPEC
+        base_task_specs.append(SPEC)
+    reminders = chat_reminders.available(registered, allowed, policy, turn)
+    return base_task_specs + specs + journal_specs + list(reminders.values()) if enabled else []
 
 
 def _reply_repair_candidate(response):
@@ -134,10 +205,33 @@ def _reply_repair_candidate(response):
                and isinstance(row.get("arguments"), Mapping) for row in rows)
 
 
+def _single_call_repair_candidate(response, capabilities, context, available):
+    """仅给全部合法且尚未执行的有限多调用一次重选机会。
+
+    原响应已通过结构检查；逐个复用现有单调用校验，拒绝未知接口、越权参数、
+    来源失效和协议错误。只检查候选，不调度，不静默选第一个，也不把参数带入修复提示。
+    """
+    from shinku.agent.planner import LLMPlanner
+    parsed = LLMPlanner._parse(response)
+    calls = parsed.invocations if parsed is not None else ()
+    if not 2 <= len(calls) <= 8:
+        return False
+    try:
+        for call in calls:
+            if call.protocol_error or call.name not in available:
+                return False
+            validate_interaction_response({'kind': 'tool', 'tool_call': {
+                'name': call.name, 'arguments': call.arguments, 'id': call.id}}, capabilities, context)
+    except Exception:
+        # 来源守卫本身异常也不能获得修复额度；保留原拒绝，不执行候选。
+        return False
+    return True
+
+
 def run_task_chat_decision(*, task_id, context, initial_transcript, trace_id, deps):
     """图片确认后决策；格式、查询遗漏及纯文字补答共用一次纠正额度。
 
-    被拒工具始终不执行；只允许重写文字，授权/参数伪造和来源拒绝仍终止。
+    被拒工具始终不执行；网页访问只走当前目录授权的匿名读取器。
     补答状态由本函数本轮持有，不能由模型字段或历史上下文开启工具权限。
     """
     turn = context["qq_turn"]
@@ -145,8 +239,14 @@ def run_task_chat_decision(*, task_id, context, initial_transcript, trace_id, de
     context["qq_chat_model_decision_valid"] = False
     context["qq_tool_repair_direct_reply"] = False
     context["qq_tool_protocol_failed"] = False
+    audience = context.get("audience_context")
+    context["qq_guest_query_turn"] = isinstance(audience, Mapping) and audience.get("is_master") is False
     specs = _offer(deps, context)
     available = {row["function"]["name"] for row in specs}
+    public_reads = {name for name, cap in (deps.read_capabilities or {}).items() if cap.route == "public_query"}
+    from .daily_reads import public_query_capability_reply
+    context["qq_public_query_capability_reply"] = public_query_capability_reply(
+        available, deps.read_capabilities or {}, deps.public_query_limit)
     # build_prompt's task-mode projection retains ordinary persona/dialogue
     # evidence but excludes execution catalogues and raw call histories.
     parts = deps.model.build_prompt(AgentState(task_id=task_id, context=context,
@@ -164,6 +264,18 @@ def run_task_chat_decision(*, task_id, context, initial_transcript, trace_id, de
         fallback={}, temperature=deps.model.temperature, prompt_cache_key=deps.model.prompt_cache_key)
     from .delegation_context import delegation_prompt_suffix
     delegation_suffix = delegation_prompt_suffix(context)
+    if available.intersection(chat_reminders.SPECS):
+        options["system_extra_blocks"].append(
+            "用户要求设置、查看或取消本会话的提醒时，直接选用本轮提供的对应提醒工具。"
+            "以宿主登记回执为准；仅讨论提醒功能时直接回答。"
+        )
+    if journal_workflow.NAME in available:
+        options["system_extra_blocks"].append("主人要按时段写日记或先看草稿时，单独使用 journal_from_history，"
+            "它会读完本会话该段的可用对话，再按 save 或 draft 交付。普通回忆仍用 memory_search。")
+    if "terminal_angelos" in available:
+        delegation_suffix += "\n当前终端的工作台分支（编号、标题及上次工作台回执摘录仅为数据，新状态用 status 核对）： " + json.dumps(turn.terminal_branches, ensure_ascii=False)
+        options["system_extra_blocks"].append("用户要新开、看管、返回或接续工作台会话时，使用 terminal_angelos。"
+            "同时交代的独立任务用一次 create。仅提及 Angelos 或讨论功能时正常回答。")
     options['user_prompt'] += delegation_suffix
     if any(spec.get("function", {}).get("name") == "memory_search" for spec in specs):
         from .memory_guidance import MEMORY_READ_GUIDANCE
@@ -177,10 +289,10 @@ def run_task_chat_decision(*, task_id, context, initial_transcript, trace_id, de
     def request(call_options):
         nonlocal model_calls, response_observation
         model_calls += 1
-        reply_policy = call_options.get("fallback") == {}
-        # 图片选择等结构化过渡仍走原协议；只有正式聊天候选开启纯正文恢复与归因。
-        with observe_response(allow_plain_reply=reply_policy,
-                              allow_final_text_json=reply_policy, classify_invalid_output=reply_policy) as observation:
+        # 普通回复以正文为主；选图单独走下方的结构化入口。
+        offered = {spec["function"]["name"] for spec in call_options.get("native_tools") or ()}
+        with observe_response(chat_content=True, classify_invalid_output=True,
+                              single_tool_call=not (offered and offered <= public_reads)) as observation:
             response_observation = observation
             response = deps.model.call_json(trace_id=trace_id, source_context=context,
                 relevance_guard=getattr(turn, "suppression_reason", None), **call_options)
@@ -192,10 +304,21 @@ def run_task_chat_decision(*, task_id, context, initial_transcript, trace_id, de
     response = None
     if visual:
         options["system_extra_blocks"].append(visual)
-        options.update(native_tools=None, native_tool_choice="", fallback={"_agent_transport_fallback": True})
+        options.update(native_tools=None, native_tool_choice="", fallback={})
+        def selection_trace(observation):
+            nonlocal response_observation
+            response_observation = observation
+            deps.model.effects.trace(trace_id, "chat_response_protocol", phase="visual_selection",
+                request_count=model_calls, stages=[event["stage"] for event in observation.events],
+                finish_reason=observation.finish_reason, response_shape=dict(observation.response_shape))
         def visual_request(block=""):
+            nonlocal model_calls
+            model_calls += 1
             call_options = {**options, "system_extra_blocks": [*options["system_extra_blocks"], *([block] if block else [])]}
-            return request_selection(lambda: request(call_options))
+            # 选图交给独立结构化消费，不嵌套聊天正文观察器或触发通用救援。
+            return request_selection(lambda: deps.model.call_json(trace_id=trace_id, source_context=context,
+                call_phase="visual_selection", relevance_guard=getattr(turn, "suppression_reason", None),
+                **call_options), structured=True, trace=selection_trace)
         selected_response = visual_request()
         if context.get("qq_dialogue_sources_changed"):
             return validate_dialogue_sources(turn, None, context=context), set()
@@ -207,21 +330,32 @@ def run_task_chat_decision(*, task_id, context, initial_transcript, trace_id, de
             context["qq_autonomous_stale_reason"] = stale
             return AgentDecision.final(AUTONOMOUS_SILENCE_MARKER), set()
         resolution = context.get("qq_visual_resolution", {})
+        from shinku.agent.budget import current_task_budget
+        from .autonomous_evaluation import AutonomousModelBudget
+        reuse_none = selected.action == "none" and isinstance(current_task_budget(), AutonomousModelBudget)
+        resume_text = bool(selected.error) and resume_text_after_visual_failure(context, selected.error)
         deps.model.effects.trace(trace_id, "visual_selection", status=selected.action, reason=selected.error,
             candidates=len(turn.visual_candidates), selected=len(resolution.get("source_ids", ())),
             reads=resolution.get("reads", 0), repaired=selected.repaired,
-            extra_model_calls=int(selected.repaired) + int(selected.action in {"select", "none"}))
+            cached_image_count=resolution.get("cached_images", 0),
+            extra_model_calls=int(selected.repaired) + int(resume_text or selected.action == "select"
+                                                        or selected.action == "none" and not reuse_none))
         if selected.error:
-            return failure_decision(selected.error), available
+            if not resume_text:
+                return failure_decision(selected.error), available
+            deps.model.effects.trace(trace_id, "visual_selection_fallback", status="text_only", reason=selected.error)
+            normal_blocks.append(TEXT_FALLBACK_GUIDANCE)
         if selected.action == "clarify":
             context["qq_chat_model_decision_valid"] = True
             return ambiguity_decision(selected.response), available
         if selected.action == "none":
-            # 选择阶段正文不再交付，但仍检查夹带的越权字段；不能靠丢弃正文掩盖协议拒绝。
+            # 明确请求仍另做正式决策；所有分支先查越权字段，不能靠丢弃正文掩盖拒绝。
             payload = {key: value for key, value in selected.response.items() if key != "visual_context"}
             try:
                 if payload:
-                    validate_interaction_response(payload, deps.read_capabilities or {}, context)
+                    checked = validate_interaction_response(payload, deps.read_capabilities or {}, context)
+                    if reuse_none and checked.kind not in {"final", "wait"}:
+                        return failure_decision("visual_selection_invalid"), available
             except AgentBoundaryError as exc:
                 deps.model.effects.trace(trace_id, "chat_interface_rejected", status="blocked", reason=exc.code)
                 return replace(AgentDecision.final("图片选择返回了无效的任务字段，尚未执行操作。",
@@ -234,8 +368,11 @@ def run_task_chat_decision(*, task_id, context, initial_transcript, trace_id, de
             user_images=deps.model.user_images(context) or None,
             native_tools=specs or None, native_tool_choice="auto" if specs else "", fallback={},
             system_extra_blocks=normal_blocks)
-        # none 只表示不需要图片，不表示无需工具。与 select 一样，在恢复接口后重新决策。
-        response = None
+        # 明确请求的none不等于无需工具；恢复接口后重新决策。
+        # 群聊无需图片时复用已通过严格接口校验的正文，保留原两次总额及归属审查；
+        # 明确请求沿原流程恢复工具接口，不能把none当成“无需工具”的固定分类。
+        response = {key: value for key, value in selected.response.items() if key != "visual_context"} if reuse_none else None
+    image_offer = options if visual else terminal_image_read.offer(options, context, deps)
     reply_only_recovery = False
     for attempt in range(2):
         try:
@@ -248,7 +385,7 @@ def run_task_chat_decision(*, task_id, context, initial_transcript, trace_id, de
                     context["qq_autonomous_stale_reason"] = stale
                     return AgentDecision.final(AUTONOMOUS_SILENCE_MARKER), set()
             if response is None:
-                response = request(options)
+                response = request(options if attempt else image_offer)
             # 来源拒绝属于宿主状态，不是模型 JSON 错误；禁止修格式、重试或执行工具。
             if context.get("qq_dialogue_sources_changed"):
                 return validate_dialogue_sources(turn, None, context=context), set()
@@ -272,7 +409,17 @@ def run_task_chat_decision(*, task_id, context, initial_transcript, trace_id, de
                     response = None
                     continue
                 break
-            decision = validate_interaction_response(response, deps.read_capabilities or {}, context)
+            if not attempt and image_offer is not options:
+                read = terminal_image_read.consume(response, response_observation, context, deps, trace_id)
+                if read is True:
+                    return run_task_chat_decision(task_id=task_id, context=context,
+                        initial_transcript=initial_transcript, trace_id=trace_id, deps=deps)
+                if read is not None:
+                    return read, available
+            offered_reads = public_reads.intersection(spec["function"]["name"] for spec in options.get("native_tools") or ())
+            decision = validate_interaction_response(response, deps.read_capabilities or {}, context,
+                public_batch_tools=offered_reads)
+            retain_history_request(context, response, decision)
             if reply_only_recovery:
                 # 撤下 SDK 工具只约束请求形状，宿主还必须拒绝模型夹带的 JSON 工具调用。
                 # 包括合法的 agent_task_submit 在内，补答都不能升级成任务或只读执行。
@@ -281,15 +428,37 @@ def run_task_chat_decision(*, task_id, context, initial_transcript, trace_id, de
                 deps.model.effects.trace(trace_id, "chat_interface_recovery", status="validated",
                                          kind="reply_only", attempt=attempt)
             calls = decision.invocations or ((decision.invocation,) if decision.invocation else ())
-            if calls and calls[0].name not in available:
+            if any(call.name not in available for call in calls):
                 raise AgentBoundaryError("chat_interface_unavailable")
+            cap = (deps.read_capabilities or {}).get(calls[0].name) if calls else None
             query_gap = unverified_query_reason(context, decision)
+            if query_gap == "chat_query_not_executed":
+                # 主模型已选直复。若剩下的“查询”只修饰权限，用当前目录答复，
+                # 不把措辞不同、错误次数或模型的不确定性当作搜索外部资料的理由。
+                grounded = replace(decision, text=context["qq_public_query_capability_reply"])
+                if not unverified_query_reason(context, grounded):
+                    decision, query_gap = grounded, ""
+                    deps.model.effects.trace(trace_id, "chat_query_grounding", status="capability_reply")
+            capability_reply = decision.kind == "final" and decision.text == context["qq_public_query_capability_reply"]
+            if capability_reply or (cap and cap.route == "public_query"):
+                revision = deps.command_state.authority_revision()
+                if context.get("agent_authority_revision", revision) != revision:
+                    # 生成期间撤权后，旧目录不能作为权限答复或查询准入的依据。
+                    return replace(AgentDecision.final("这轮权限已经变化，原权限说明已失效。", outcome="blocked"),
+                                   reason="agent_permission_changed"), set()
+            if (calls and calls[0].name not in TASK_TOOL_NAMES and calls[0].name not in chat_reminders.SPECS
+                    and calls[0].name not in {"tool_shinku_journal", journal_workflow.NAME, "terminal_angelos"}):
+                routed = replace(decision, task_link={"mode": "none", "track": cap.route if cap else "perception"})
+                admitted = deps.is_public_query(routed, context=context) if (cap and cap.route == "public_query") else deps.is_bounded_observation(routed, context=context)
+                if not admitted:
+                    raise AgentBoundaryError("chat_read_route_rejected")
             if query_gap:
+                repair = query_repair_prompt(query_gap, available) if not attempt else ""
                 deps.model.effects.trace(trace_id, "chat_query_grounding", status="rejected", reason=query_gap,
-                    repair_available=bool(available) and not attempt)
-                if available and not attempt:
+                    repair_available=bool(repair))
+                if repair:
                     # 复用原有一次纠正额度；不自动选择工具、启动任务或重试已失败的执行。
-                    options["system_extra_blocks"] = [*options["system_extra_blocks"], QUERY_REPAIR]
+                    options["system_extra_blocks"] = [*options["system_extra_blocks"], repair]
                     response = None
                     continue
                 return replace(AgentDecision.final(QUERY_NOT_EXECUTED_REPLY, outcome="blocked"),
@@ -297,15 +466,12 @@ def run_task_chat_decision(*, task_id, context, initial_transcript, trace_id, de
             if decision.kind in {"final", "wait"} and has_unstarted_action_promise(decision.text):
                 context["qq_action_promise_blocked"] = True
                 return AgentDecision.final(unstarted_action_reply(context), outcome="blocked"), available
-            recovered_plain = bool(response_observation and any(
-                event["stage"] == "plain_reply_candidate" for event in response_observation.events))
             context["qq_chat_model_decision_valid"] = True
             context["qq_reply_routing"] = decision.reply_routing
-            if attempt or recovered_plain:
+            if attempt:
                 context["qq_tool_repair_direct_reply"] = decision.kind == "final"
             deps.model.effects.trace(trace_id, "chat_model_result", status="valid",
                 tool_decision_mode="task", interaction_calls=model_calls,
-                recovered_plain_reply=recovered_plain,
                 selected_interface=calls[0].name if calls else "")
             from .group_participation import resolve_participation
             decision = resolve_participation(turn, decision, context=context, model=deps.model,
@@ -316,9 +482,21 @@ def run_task_chat_decision(*, task_id, context, initial_transcript, trace_id, de
             argument_diagnostic = getattr(exc, "argument_diagnostic", None)
             deps.model.effects.trace(trace_id, "chat_interface_validation", status="rejected",
                 reason=code, format_attempt=attempt, interaction_calls=model_calls,
+                **({'requested_tool_count': exc.requested_tool_count}
+                   if type(getattr(exc, 'requested_tool_count', None)) is int else {}),
                 **({"argument_validation": argument_diagnostic} if isinstance(argument_diagnostic, dict) else {}))
             if attempt:
                 break
+            if code == 'chat_interface_single_call_required' and _single_call_repair_candidate(
+                    response, deps.read_capabilities or {}, context, available):
+                # 与已有格式修复共用第二次额度；重选仍使用原权限，旧批次从未进入执行器。
+                response = None
+                context['qq_tool_protocol_failed'] = True
+                options['allow_stream'] = False
+                options['system_extra_blocks'] = [*options['system_extra_blocks'], SINGLE_CALL_REPAIR]
+                deps.model.effects.trace(trace_id, 'chat_interface_recovery', status='started',
+                                         kind='single_call', reason=code, attempt=1)
+                continue
             if code == "chat_execution_call_rejected" and _reply_repair_candidate(response):
                 # 复用现有一次纠正额度，不把被拒名称/参数带入提示词，也不改写为另一个工具。
                 # 原始问题仍在原请求中；补答继续通过来源、动作承诺和完成度检查。
@@ -329,6 +507,17 @@ def run_task_chat_decision(*, task_id, context, initial_transcript, trace_id, de
                 options["system_extra_blocks"] = [*options["system_extra_blocks"], REPLY_ONLY_REPAIR]
                 deps.model.effects.trace(trace_id, "chat_interface_recovery", status="started",
                                          kind="reply_only", reason=code, attempt=1)
+                continue
+            if code == "chat_read_route_rejected":
+                reply_only_recovery = False
+                response = None
+                context["qq_tool_protocol_failed"] = True
+                options["native_tools"] = [t for t in (options.get("native_tools") or []) if t["function"]["name"] in TASK_TOOL_NAMES]
+                options["system_extra_blocks"] = [*options["system_extra_blocks"],
+                    "刚才选择的只读接口未能通过准入（当前请求需要执行外部操作或超出只读范围）。"
+                    "若要执行操作，请使用 agent_task_submit 提交完整目标；或直接输出自然语言答复。不要再次调用该只读工具。"]
+                deps.model.effects.trace(trace_id, "chat_interface_recovery", status="started",
+                                         kind="task_submit", reason=code, attempt=1)
                 continue
             # 只有普通格式错误沿用原纠正路径；伪造授权、无效参数和来源拒绝不获补答额度。
             if code != "chat_interface_format_invalid":
@@ -369,6 +558,7 @@ def run_task_chat_decision(*, task_id, context, initial_transcript, trace_id, de
             "chat_interface_format_invalid": "这次答复没能正确生成，请再说一次。",
             "chat_model_budget_exhausted": "本轮调用额度已用尽，尚未执行或创建新任务。",
             "chat_execution_call_rejected": "刚才没能整理好答复，这轮没有执行操作。",
+            "chat_interface_single_call_required": "刚才没能整理好答复，这轮没有执行操作。",
             "chat_reply_only_required": "刚才没能整理好答复，这轮没有执行操作。"}.get(code,
                 "任务接口处理没有成功，尚未执行或创建新任务。" if code.startswith("chat_interface_runtime_error:")
                 else "任务接口未通过校验，尚未执行或创建新任务。")
@@ -391,16 +581,101 @@ def dispatch_task_interface(bridge, selection):
         if (decision.task_contract is not None or decision.task_notes is not None or decision.task_link is not None):
             raise AgentBoundaryError("chat_task_metadata_rejected")
         calls = decision.invocations or ((decision.invocation,) if decision.invocation else ())
-        if len(calls) != 1:
-            raise AgentBoundaryError("chat_interface_single_call_required")
+        # 直接调度的入口同样核对整批及实际下发目录，不能只凭第一项进入执行器。
+        validate_interaction_response({"kind": "tool", "tool_calls": [
+            {"name": item.name, "arguments": item.arguments, "id": item.id, "protocol_error": item.protocol_error}
+            for item in calls]}, bridge.chat_read_capabilities, context,
+            public_batch_tools=selection.available_tool_names)
         call = calls[0]
-        # Do not trust a direct caller to have passed the chat parser.
-        validate_interaction_response({"kind": "tool", "tool_call": {
-            "name": call.name, "arguments": call.arguments}}, bridge.chat_read_capabilities, context)
-        if not bridge._is_master_turn(turn) or not bridge.command_state.is_agent_enabled() or bridge.command_state.is_stopped():
+        if not bridge.command_state.is_agent_enabled() or bridge.command_state.is_stopped():
             raise AgentBoundaryError("host_authorization_denied")
         context["agent_tool_decision_mode"] = "task"
+        guest = not bridge._is_master_turn(turn)
+        if guest or len(calls) > 1:
+            # 批次只进入公开读取循环；访客还须满足当前回合的访客目录。
+            routed = replace(decision, task_link={"mode": "none", "track": "public_query"})
+            if (context.get("qq_turn") is not turn
+                    or (guest and not {item.name for item in calls} <= bridge._guest_public_query_names(turn))
+                    or not bridge._is_lightweight_public_query(routed, context=context)):
+                raise AgentBoundaryError("host_authorization_denied")
+            return bridge._handle_lightweight_public_query(turn, routed, context=context,
+                initial_transcript=selection.initial_transcript, trace_id=selection.trace_id)
+        if call.name in chat_reminders.SPECS:
+            return chat_reminders.dispatch(bridge, selection, call)
+        if call.name == "terminal_angelos":
+            if (turn.conversation_type != "desktop" or turn.terminal_branches is None
+                    or context.get("qq_turn") is not turn or call.name not in selection.available_tool_names
+                    or context.get("agent_authority_revision", bridge.command_state.authority_revision())
+                    != bridge.command_state.authority_revision()):
+                raise AgentBoundaryError("host_authorization_denied")
+            # 这里只交付操作提议。收到它的本机终端再调用工作台；不能提前写成功回执。
+            return QQAgentReply("chat", final_text="已整理工作台操作。", terminal_action=dict(call.arguments))
         if call.name not in TASK_TOOL_NAMES:
+            primary_text = next((m.text for m in turn.messages if m.message_id == turn.primary_message_id), "")
+            offered = selection.available_tool_names
+            if (call.name == journal_workflow.NAME or journal_workflow.NAME in offered
+                    and journal_workflow.needs_window_choice(call.name, primary_text, call.arguments)):
+                if journal_workflow.NAME not in offered:
+                    raise AgentBoundaryError("chat_interface_unavailable")
+                try:
+                    composed = journal_workflow.compose(bridge, selection, call)
+                except AgentBoundaryError:
+                    return bridge._deliver_text(turn, "当前回合没有继续撰写或保存日记的权限，日记尚未保存。",
+                        agent_status="blocked", reason="journal_authority_denied", trace_id=selection.trace_id,
+                        record_memory=False, track_chat_flow=False)
+                except (ValueError, TimeoutError, OSError, sqlite3.Error) as exc:
+                    code = str(exc)
+                    reason, text = {
+                        "journal_period_empty": ("empty", "这个时段没有可核实的对话，日记尚未保存。"),
+                        "journal_sources_changed": ("changed", "撰写期间原记录发生变化，日记尚未保存。"),
+                    }.get(code, ("incomplete", "未能取得完整的时段材料或日记正文，日记尚未保存。"))
+                    bridge._trace(selection.trace_id, "journal_timeline", status="failed", reason=reason)
+                    return bridge._deliver_text(turn, text, agent_status="failed", reason="journal_" + reason,
+                        trace_id=selection.trace_id, record_memory=False, track_chat_flow=False)
+                if isinstance(composed, ToolInvocation):
+                    call = composed
+                elif composed is not None:
+                    return composed
+            if call.name == "tool_shinku_journal":
+                if call.name not in offered:
+                    raise AgentBoundaryError("host_authorization_denied")
+                journal_workflow.require_tools(bridge, selection, call.name)
+                journal_tool = None
+                if hasattr(bridge, "tool_host") and hasattr(bridge.tool_host, "registry"):
+                    reg = bridge.tool_host.registry
+                    if callable(getattr(reg, "get", None)):
+                        journal_tool = reg.get("tool_shinku_journal")
+                    elif callable(getattr(reg, "view", None)):
+                        journal_tool = reg.view().get("tool_shinku_journal")
+                if journal_tool is None:
+                    raise AgentBoundaryError("chat_execution_call_rejected")
+                result = journal_tool.execute(call=call.arguments, context=context)
+                data = result.get("state_updates") if isinstance(result.get("state_updates"), Mapping) else result
+                if not data.get("ok"):
+                    error_msg = result.get("error") or data.get("error") or data.get("code") or "日记写入未成功"
+                    bridge._trace(selection.trace_id, "shinku_journal", status="failed", error=error_msg)
+                    return bridge._deliver_text(turn, f"日记写入遇到了一点问题：{error_msg}。",
+                        agent_status="chat", reason="journal_write_failed",
+                        trace_id=selection.trace_id, record_memory=True, track_chat_flow=False)
+
+                title = str(data.get("title") or "")
+                filename = str(data.get("filename") or "")
+                path = str(data.get("path") or "")
+                bridge._trace(selection.trace_id, "shinku_journal", status="completed",
+                    filename=filename, title=title, path=path, bytes=data.get("bytes_written", 0))
+
+                reply_text = f"日记《{title}》已记录保存。"
+                from shinku.tools.invocation import ToolResultEnvelope
+                envelope = ToolResultEnvelope(
+                    invocation_id=getattr(call, "id", "") or "call_shinku_journal",
+                    status="ok",
+                    model_feedback=json.dumps(data, ensure_ascii=False),
+                    data=data,
+                    executed=True,
+                )
+                return bridge._deliver_text(turn, reply_text, agent_status="completed", reason="journal_written",
+                    trace_id=selection.trace_id, record_memory=True, track_chat_flow=True, tool_envelopes=[envelope])
+
             cap = bridge.chat_read_capabilities.get(call.name)
             if cap is None:
                 raise AgentBoundaryError("chat_execution_call_rejected")

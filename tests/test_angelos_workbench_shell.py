@@ -33,10 +33,12 @@ def test_command_new_conversation_keeps_running_task(coding):
     p.locator('#message-input').fill('HOLD_TASK 合成任务')
     p.locator('#send-message').click()
     assert c.entered.wait(8)
-    p.wait_for_function('()=>current.turns.length>0')
-    original=p.evaluate('current.id')
+    # 读取用户实际选中的会话，不绑定 app.js 内部状态变量。
+    p.locator('#stop-response').wait_for()
+    original=p.locator('button.conversation-item[aria-current=true]').get_attribute('data-conversation')
+    assert original==c.conversation['id']
     command(p,'新建对话')
-    p.wait_for_function('(old)=>current.id!==old',arg=original)
+    p.locator(f'button.conversation-item[aria-current=true]:not([data-conversation="{original}"])').wait_for()
     assert not c.release.is_set() and len(c.calls)==1
     assert c.bench.store.read('conversation',original)['turns'][0]['stage']=='executing'
     assert p.locator('#running-list [data-conversation="'+original+'"]').count()==1

@@ -21,7 +21,13 @@ def current_guard(bridge, turn, context, source, trace_id):
         if not bridge.command_state.is_agent_enabled():
             return "agent_disabled"
         if bridge._owner_gate_enabled() and scope.requester not in bridge.master_user_ids:
-            return "requester_unauthorized"
+            # 只允许本条消息的前台公开读取结果进入表达。任务、其他路线或越界回执均拒绝。
+            evidence = source.get("evidence") or []
+            allowed = bridge._guest_public_query_names(turn)
+            if (source.get("task_id") or source.get("route") != "public_query"
+                    or not isinstance(evidence, list) or not evidence
+                    or any(not isinstance(row, dict) or row.get("tool") not in allowed for row in evidence)):
+                return "requester_unauthorized"
         task_id = source.get("task_id")
         if task_id:
             task = bridge.task_store.get(task_id, requester=scope.requester, session=scope.session)
@@ -57,13 +63,14 @@ def current_guard(bridge, turn, context, source, trace_id):
 
 
 def publish_expression(bridge, turn, source, *, context, trace_id, status, reason, envelopes, remember=None,
-                       prepared=None, lease_guard=None):
+                       prepared=None, lease_guard=None, host_failure=False, host_progress=False):
     scope, guard = current_guard(bridge, turn, context, source, trace_id)
     if lease_guard is not None:
         host_guard = guard
         guard = lambda: host_guard() or lease_guard()
     service = bridge.result_expression
-    record = prepared if prepared is not None else service.prepare(source, scope=scope, check_current=guard)
+    record = prepared if prepared is not None else service.prepare(source, scope=scope, check_current=guard,
+        **({"host_failure": True} if host_failure else {}), **({"host_progress": True} if host_progress else {}))
     context["agent_execution_result" if source.get("task_id") else "agent_query_result"] = source
     context["agent_result_expression"] = record
     bridge._trace(trace_id, "result_expression", status=record["status"],
@@ -181,12 +188,25 @@ def replay_task_expression(bridge, turn, *, task_id, context, trace_id=""):
 
 
 def finish_query_expression(bridge, turn, text, *, context, status, reason, route, envelopes,
-                            trace_id="", answer_evidence=None, source_guard=None):
+                            trace_id="", answer_evidence=None, source_guard=None, host_failure=False, partial_answer_hash="",
+                            failed_image_count=None):
     source = build_query_result(context, turn, envelopes, route=route, status=status, reason=reason,
-                               text=text, answer_evidence=answer_evidence)
+                               text=text, answer_evidence=answer_evidence, partial_answer_hash=partial_answer_hash,
+                               failed_image_count=failed_image_count)
     if source is None:
         return QQAgentReply(status, reason="expression_scope_missing", delivery_status="suppressed")
+    if host_failure:
+        # 只有本次查询全失败的宿主回执可用无模型表达；把说明纳入结果哈希，保持归档幂等。
+        if route != "public_query" or status != "failed" or not envelopes or any(e.status == "ok" for e in envelopes):
+            return QQAgentReply(status, reason="expression_host_failure_invalid", delivery_status="suppressed")
+        from shinku.agent_runtime.results import seal_result
+        source.pop("result_hash", None)
+        source["execution_report"] = {"text": text, "source": "host_query_failure", "is_fact_evidence": False}
+        source = seal_result(source)
+    elif source.get("execution_report", {}).get("source") == "host_image_query_failure":
+        host_failure = True
     # 复用原表达/发布守卫执行历史来源回查；生成期间撤销后不发布旧原文或旧草稿。
     return publish_expression(bridge, turn, source, context=context, trace_id=trace_id,
                               status=status, reason=reason, envelopes=envelopes,
-                              lease_guard=source_guard)
+                              lease_guard=source_guard, host_failure=host_failure,
+                              host_progress=source.get("execution_report", {}).get("source") in {"host_query_progress", "reviewed_partial_answer"})

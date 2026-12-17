@@ -156,6 +156,14 @@ def test_http_scope_readonly_and_actual_agent_roundtrip(tmp_path):
             assert stats['summary']['totalTokens'] == 480 and stats['unrecordedTurns'] == 1
             fresh = UsageView(tmp_path/'usage-view.sqlite3')
             assert len(fresh.read([turn['task_id']])) == 3
+            # 单次结算超过阈值，正式进度接口和 CLI 都能看到；刷新不重新调用模型。
+            host.usage_view(event(turn['task_id'], 'expensive', reply=response(100000, hit=40000)))
+            endpoint_turn = endpoint + '/turns/' + turn['id']
+            updates = client.get(endpoint_turn).json()['turn']['live_progress']['updates']['rows']
+            notice, = [row for row in updates if row['source'] == 'provider_usage']
+            assert notice['is_error'] and '未命中 60,000 token · 命中 40,000 token · 命中率 40.0%' in notice['text']
+            assert host.read_progress(other['id'], turn)['available'] is False
+            assert len(calls) == 3
     finally:
         service.coordinator.shutdown(wait=True)
 
@@ -271,3 +279,43 @@ def test_usage_statusbar_is_outside_composer_and_scrolling_messages():
     assert any(ident=='usage-popover' for _,ident,_ in dom.parents['usage-summary'])
     assert all('composer-shell' not in classes.split() for _,_,classes in dom.parents['usage-summary'])
     assert any(ident=='usage-details' for _,ident,_ in dom.parents['usage-advanced'])
+
+
+def test_cache_miss_threshold_is_per_physical_call_and_requires_consistent_usage(tmp_path):
+    path = tmp_path / 'usage.sqlite3'
+    view = UsageView(path)
+    for name, usage in {
+        'below': {'prompt_cache_miss_tokens': 49999},
+        'equal': {'prompt_cache_miss_tokens': 50000},
+        'explicit': {'prompt_cache_miss_tokens': 50001},
+        'deduced': {'prompt_tokens': 100000, 'prompt_tokens_details': {'cached_tokens': 49999}},
+        'absent': {'prompt_tokens': 100000},
+        'creation': {'input_tokens': 100000, 'cache_read_input_tokens': 100, 'cache_creation_input_tokens': 10},
+        'conflict': {'prompt_tokens': 100000, 'prompt_cache_hit_tokens': 50000, 'prompt_cache_miss_tokens': 60000},
+    }.items():
+        view(event('task', name, reply={'usage': usage}))
+    view(event('task', 'inflight', status='started', reply=response(150000)))
+    view(event('other-task', 'foreign', reply=response(150000)))
+    with bind_provider_calls('prepare:c:t', view):
+        list(observed_completion(lambda **kw: iter([response(160000), response(200000)]), {'stream': True}))
+    bindings = ['task', 'prepare:c:t']
+    rows = view.cache_miss_updates(bindings)
+    assert len(rows) == 3 and all(row['is_error'] for row in rows)
+    assert any('explicit' in row['id'] and '命中量及命中率未知' in row['text'] for row in rows)
+    assert any('deduced' in row['id'] and '未命中 50,001 token' in row['text'] for row in rows)
+    assert any('未命中 199,920 token' in row['text'] for row in rows)
+    assert UsageView(path).cache_miss_updates(bindings) == rows
+
+
+def test_cli_displays_each_cache_error_once_during_long_watch():
+    from types import SimpleNamespace
+    from shinku.angelos_cli.session import Session
+    rows = [{'id': str(i), 'text': f'[error] 本次 API 请求缓存 {i}', 'is_error': True} for i in range(260)]
+    progress = {'updates': {'rows': rows}}
+    seen = []
+    sequence = iter([{'progress': progress, 'active': active, 'status': status}
+                     for active, status in ((True, 'running'), (False, 'completed'))])
+    session = SimpleNamespace(say=lambda _: None, approvals=lambda _: [],
+        notify=lambda msg, **kw: seen.append((kw.get('kind'), msg)), observe=lambda *a, **kw: next(sequence))
+    Session.watch(session, 'c', 't', interval=0)
+    assert [msg for kind, msg in seen if kind == 'error'] == [row['text'] for row in rows]

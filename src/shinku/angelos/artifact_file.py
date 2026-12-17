@@ -9,6 +9,10 @@ from pathlib import Path
 import stat
 
 
+# 当前文件下载与历史归档共用此上限，不能因增加副本存储放大单次读取预算。
+MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
+
+
 def read_artifact(artifact, workspace):
     raw, expected = artifact.get('path'), artifact.get('sha256')
     if not isinstance(raw, str) or not raw or not isinstance(expected, str) or len(expected) != 64:
@@ -34,12 +38,12 @@ def read_artifact(artifact, workspace):
         with os.fdopen(file_fd, 'rb') as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ValueError('artifact_unavailable')
-            data = stream.read(32 * 1024 * 1024 + 1)
+            data = stream.read(MAX_ARTIFACT_BYTES + 1)
     except OSError as exc:
         raise ValueError('artifact_unavailable') from exc
     finally:
         if fd is not None:
             os.close(fd)
-    if len(data) > 32 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != expected:
+    if len(data) > MAX_ARTIFACT_BYTES or hashlib.sha256(data).hexdigest() != expected:
         raise ValueError('artifact_changed_or_oversized')
     return parts[-1], data

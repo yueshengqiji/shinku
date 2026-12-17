@@ -56,3 +56,39 @@ def test_projection_excludes_reasoning_final_protocol_and_redacts():
     rows=read_updates(host,'task')['rows']
     assert len(rows)==1 and rows[0]['text']=='检查配置 [redacted]'
     assert read_updates(host,'other')['rows']==[]
+
+
+def test_gemini_silent_fallback_milestones_and_error_alerts():
+    view=ReasoningView();host=SimpleNamespace(reasoning_view=view,
+        profile=SimpleNamespace(runtime=SimpleNamespace(_redact_secrets=lambda s,**kw:s)))
+    # 模拟 Gemini 哑巴调用：view 中没有任何 text
+    task = {
+        'task_id': 'task_silent',
+        'tool_calls': [
+            {'id': 'c1', 'name': 'workspace_search', 'arguments': {'query': 'user'}},
+            {'id': 'c2', 'name': 'workspace_read_lines', 'arguments': {'path': 'a.py'}},
+            {'id': 'c3', 'name': 'workspace_apply_patch', 'arguments': {'patch': '...'}},
+            {'id': 'c4', 'name': 'private_shell', 'arguments': {'command': 'pytest tests/test_foo.py'},
+             'data': {'state_updates': {'execution_session': {'returncode': 0, 'status': 'completed'}}}},
+            {'id': 'c5', 'name': 'private_shell', 'arguments': {'command': 'git diff --stat'},
+             'data': {'state_updates': {'execution_session': {'returncode': 1, 'status': 'completed'}}}},
+            {'id': 'c6', 'name': 'some_failing_tool', 'status': 'error', 'arguments': {}},
+        ]
+    }
+    updates = read_updates(host, 'task_silent', task=task)
+    rows = updates['rows']
+    # 检查普通搜索与只读被成功过滤，未进入里程碑
+    assert not any('workspace_search' in r['text'] or 'workspace_read_lines' in r['text'] for r in rows)
+    # 检查补丁修改与命令运行正常提取
+    assert any('[patch] 应用文件修改补丁' in r['text'] for r in rows)
+    assert any('[exec] 执行命令：pytest tests/test_foo.py' in r['text'] for r in rows)
+    # 检查退出码为 1 的报错提示
+    err_cmd = [r for r in rows if '退出码 1' in r['text']]
+    assert len(err_cmd) == 1
+    assert err_cmd[0]['is_error'] is True
+    assert '[error]' in err_cmd[0]['text']
+    # 检查工具执行失败的报错提示
+    err_tool = [r for r in rows if 'some_failing_tool' in r['text']]
+    assert len(err_tool) == 1
+    assert err_tool[0]['is_error'] is True
+    assert '[error]' in err_tool[0]['text']

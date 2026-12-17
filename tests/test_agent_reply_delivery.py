@@ -210,7 +210,10 @@ def test_stale_local_source_and_old_analysis_limits_do_not_reject_answer(tmp_pat
         if count <= 14:
             assert any(s['function']['name'] == 'workspace_read_lines' for s in kw['native_tools'])
             if count == 2: (tmp_path/'0.py').write_text('changed after observation')
-            return {'tool_call': {'type': 'workspace_read_lines', 'path': f'{count-1}.py'}}
+            args = {'type': 'workspace_read_lines', 'path': f'{count-1}.py'}
+            if count == 9:
+                args['investigation_reason'] = {'gap': '其余文件的结构尚未核实', 'impact': '决定文件结构总结的覆盖范围'}
+            return {'tool_call': args}
         return final('主管，已得到各文件的结构。第一份文件后来改变，其当前内容未核实。')
     with direct_env(tmp_path, respond) as (service, _, _, port, calls):
         for handler in build_workspace_tools(tmp_path, authorize=lambda ctx, write: not write):
@@ -228,6 +231,7 @@ def test_stale_local_source_and_old_analysis_limits_do_not_reject_answer(tmp_pat
 
 def test_legacy_contract_survives_resume_as_history_not_execution_gate(tmp_path):
     from work_state_fixture import plan
+    from test_angelos_maint_d_legacy import legacy_waiting_fixture
     def respond(kw, count, service, tool):
         if count == 1:
             return {'kind': 'wait', 'text': '等补充信息。', 'task_contract': demo_request(tool).contract}
@@ -235,7 +239,8 @@ def test_legacy_contract_survives_resume_as_history_not_execution_gate(tmp_path)
             return {'tool_call': {'type': 'update_work_plan', 'expected_revision': 0, 'plan': plan()}}
         return final('补充信息已收到，交付当前分析。', task_contract={'goal': '辅助计划已调整'})
     with turn_env(tmp_path, respond) as (service, tool, _, port, calls):
-        h = port.submit(AgentTurnRequest('resume', '说明工作方案'))
+        # 导入真实旧格式首轮；新版 submit 已固定模式，不能再冒充无字段旧库。
+        h = legacy_waiting_fixture(service, tool, calls)
         first = settled(port, h.task_id)
         assert first['status'] == 'waiting_user'
         original = deepcopy(service._get(AgentScope('owner', 'angelos:one'), h.task_id)['contract'])
@@ -336,3 +341,183 @@ def test_source_discovery_does_not_trigger_legacy_answer_closeout(tmp_path):
         view, result = result_for(port)
         assert view['status'] == 'completed' and len(calls) == 5
         assert len(result['evidence']) == 4
+
+
+def test_direct_reply_system_prompt_is_lean_and_keeps_strict_prompt_unchanged(tmp_path):
+    from shinku.agent.answer_protocol import ANSWER_MESSAGE_PROTOCOL, BRIEF_RULES
+    from shinku.agent_runtime.answer_guidance import ANALYSIS_EVIDENCE_GUIDANCE, ANSWER_GUIDANCE
+    from shinku.agent_runtime.context import DIRECT_EXECUTION_SYSTEM_PROMPT, EXECUTION_SYSTEM_PROMPT
+    from shinku.agent_runtime.execution_prompts import execution_system_prompt
+    from shinku.agent_runtime.reply_delivery import GUIDANCE as REPLY_DELIVERY_GUIDANCE
+    from shinku.angelos.input_routing import DIRECT_TASK_GUIDANCE
+
+    with direct_env(tmp_path, lambda *args: final()) as (service, _, _, port, calls):
+        result_for(port, '检查当前配置')
+        prompt = calls[0]['system_prompt']
+        assert DIRECT_EXECUTION_SYSTEM_PROMPT in prompt
+        assert DIRECT_TASK_GUIDANCE in prompt
+        assert REPLY_DELIVERY_GUIDANCE in prompt
+        for unwanted in (
+            'do not adopt a chat persona',
+            'completion contract',
+            ANALYSIS_EVIDENCE_GUIDANCE,
+            ANSWER_GUIDANCE,
+            ANSWER_MESSAGE_PROTOCOL,
+            BRIEF_RULES,
+        ):
+            assert unwanted not in prompt
+        # 兼容模式（strict_contract / turn=None）保持原系统提示不变。
+        strict_prompt = execution_system_prompt(None, direct=False)
+        assert strict_prompt == EXECUTION_SYSTEM_PROMPT
+        assert 'do not adopt a chat persona' in strict_prompt
+        assert ANSWER_GUIDANCE in strict_prompt
+
+
+def test_tool_output_capture_does_not_replay_supplied_materials_across_turns(tmp_path):
+    from shinku.agent_runtime.materials import MaterialSource, TaskMaterialStore
+
+    def respond(kw, count, service, tool):
+        if count <= 3:
+            return {'tool_call': {'type': 'read_self_state', 'scope': 'tools'}}
+        return final('三次只读调用后直接交付。')
+
+    with direct_env(tmp_path, respond, materials=True) as (service, _, _, port, calls):
+        service.materials = TaskMaterialStore(service.task_store)
+        original = service.authorize
+        service.authorize = lambda *args: replace(
+            original(*args),
+            material_sources=(MaterialSource('history', 'related_message', '初始背景资料', required=False),),
+        )
+        with native_sdk(lambda payload, index: (
+            {'role': 'assistant', 'content': '', 'tool_calls': [{
+                'id': f'call-{index}', 'type': 'function',
+                'function': {'name': 'read_self_state', 'arguments': '{"scope": "tools"}'},
+            }]}, 'tool_calls'
+        ) if index <= 3 else (
+            {'role': 'assistant', 'content': json.dumps({'kind': 'final', 'text': '三次调用后交付。', 'task_outcome': 'completed'}, ensure_ascii=False)}, 'stop'
+        )) as (runtime, sdk_calls):
+            service.executor.profile = replace(
+                service.executor.profile, runtime=runtime, runtime_meters_budget=True, native_tool_history=True
+            )
+            view, _ = result_for(port, '连续执行只读自查')
+            assert view['status'] == 'completed'
+            assert len(sdk_calls) == 4
+            first_messages = json.dumps(sdk_calls[0]['messages'], ensure_ascii=False)
+            assert first_messages.count('[Current supplied inputs;') == 1
+            for payload in sdk_calls[1:]:
+                tail = json.dumps(payload['messages'][len(sdk_calls[0]['messages']):], ensure_ascii=False)
+                assert '[Current supplied inputs;' not in tail
+            task = service._get(AgentScope('owner', 'angelos:one'), view['task_id'])
+            assert task['material_package']['source_count'] >= 4
+
+
+def test_direct_reply_relaxes_observe_duplicate_with_prior_summary(tmp_path):
+    """direct_reply 下只读重复拦截返回上一次摘要且不强杀任务，换参调用后重置计数。"""
+    from types import SimpleNamespace
+    from shinku.tools.workspace import tool_result
+
+    class ObserveReader:
+        tool_type = 'fixture_read'
+        agent_permission_class = 'read'
+        agent_progress_class = 'observe'
+
+        def __init__(self):
+            self.calls = []
+
+        def normalize_call(self, call):
+            return call
+
+        def tool_metadata(self):
+            return SimpleNamespace(input_schema={
+                'type': 'object',
+                'properties': {'target': {'type': 'string'}},
+                'required': ['target'],
+            })
+
+        def execute(self, *, call, context):
+            self.calls.append(call['target'])
+            return tool_result(self.tool_type, {'followup_context': f"READ_OK:{call['target']}"})
+
+    def respond(kw, count, service, tool):
+        raise AssertionError('unexpected non-sdk call')
+
+    reader = ObserveReader()
+    with direct_env(tmp_path, respond) as (service, _, _, port, _):
+        service.executor.tool_host.registry.register(reader)
+        original = service.authorize
+        service.authorize = lambda *args: replace(
+            original(*args),
+            allowed_tools=frozenset({'fixture_read'}),
+            policy=replace(original(*args).policy, risk_by_tool={'fixture_read': 'low'}),
+        )
+        # 1) read(a) 执行 -> 2) 重复 read(a) 拦截+返回摘要 -> 3) 再次重复 read(a) 仍不强杀
+        # -> 4) read(b) 执行并重置连续重复计数 -> 5) 再次重复 read(a) 仍允许 -> 6) 纯文本收尾
+        script = [
+            ({'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {'name': 'fixture_read', 'arguments': '{"target": "a"}'}}]}, 'tool_calls'),
+            ({'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c2', 'type': 'function', 'function': {'name': 'fixture_read', 'arguments': '{"target": "a"}'}}]}, 'tool_calls'),
+            ({'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c3', 'type': 'function', 'function': {'name': 'fixture_read', 'arguments': '{"target": "a"}'}}]}, 'tool_calls'),
+            ({'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c4', 'type': 'function', 'function': {'name': 'fixture_read', 'arguments': '{"target": "b"}'}}]}, 'tool_calls'),
+            ({'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c5', 'type': 'function', 'function': {'name': 'fixture_read', 'arguments': '{"target": "a"}'}}]}, 'tool_calls'),
+            ({'role': 'assistant', 'content': '已核对只读状态，直接交付结论。'}, 'stop'),
+        ]
+        with native_sdk(lambda payload, index: script[index - 1]) as (runtime, sdk_calls):
+            service.executor.profile = replace(
+                service.executor.profile, runtime=runtime, runtime_meters_budget=True, native_tool_history=True
+            )
+            view, result = result_for(port, '检查只读文件 a 与 b')
+            assert view['status'] == 'partial'
+            assert result['execution']['reason'] == 'reply_delivered'
+            assert result['execution_report']['text'] == '已核对只读状态，直接交付结论。'
+            assert reader.calls == ['a', 'b']
+            assert len(sdk_calls) == 6
+            dup_tool_msgs = [m for m in sdk_calls[2]['messages'] if m.get('role') == 'tool' and m.get('tool_call_id') == 'c2']
+            assert dup_tool_msgs and '上一次回执摘要：' in dup_tool_msgs[0]['content']
+            assert 'READ_OK:a' in dup_tool_msgs[0]['content']
+
+
+def test_direct_reply_still_blocks_change_tool_duplicates(tmp_path):
+    """direct_reply 下写/变更（change）工具重复仍严格在第 2 次拦截时触发熔断。"""
+    with direct_env(tmp_path, lambda *args: final()) as (service, tool, _, port, _):
+        with native_sdk(lambda payload, index: (
+            {'role': 'assistant', 'content': '', 'tool_calls': [{
+                'id': f'w-{index}', 'type': 'function',
+                'function': {'name': 'demo_file', 'arguments': json.dumps({'path': str(tool.path)})},
+            }]}, 'tool_calls'
+        ) if index <= 3 else (
+            {'role': 'assistant', 'content': '变更操作重复，已停止并整理已有回执。'}, 'stop'
+        )) as (runtime, sdk_calls):
+            service.executor.profile = replace(
+                service.executor.profile, runtime=runtime, runtime_meters_budget=True, native_tool_history=True
+            )
+            handle = port.submit(AgentTurnRequest('direct', '写入文件'))
+            view = settled(port, handle.task_id)
+            result = port.result(handle.task_id)
+            assert view['status'] == 'blocked'
+            assert result['execution']['reason'] == 'repeated_tool_call'
+            assert tool.calls == 1
+            assert len(sdk_calls) == 4
+
+
+def test_direct_reply_native_chain_allows_plain_text_without_json_mode(tmp_path):
+    """direct_reply 原生工具链不注入 JSON 强转提示/response_format，并完整保留代码块开头的纯文本答复。"""
+    md_reply = '```python\ncfg = {"kind": "tool", "demo": 1}\n```\n\n以上是最终 Markdown 说明。'
+    with direct_env(tmp_path, lambda *args: final()) as (service, _, _, port, _):
+        with native_sdk(lambda payload, index: (
+            {'role': 'assistant', 'content': md_reply}, 'stop'
+        )) as (runtime, sdk_calls):
+            service.executor.profile = replace(
+                service.executor.profile, runtime=runtime, runtime_meters_budget=True, native_tool_history=True
+            )
+            view, result = result_for(port, '给出代码片段说明')
+            assert view['status'] == 'partial'
+            assert result['execution']['reason'] == 'reply_delivered'
+            assert result['execution_report']['text'] == md_reply
+            assert len(sdk_calls) == 1
+            sent = sdk_calls[0]
+            assert 'response_format' not in sent
+            sys_text = '\n'.join(
+                m['content'] for m in sent['messages'] if m.get('role') == 'system' and isinstance(m.get('content'), str)
+            )
+            assert '结束时只返回一个合法 JSON 对象' not in sys_text
+            assert '本轮只输出一个合法的 JSON object' not in sys_text
+            assert '可直接输出非空的用户可见正文' in sys_text

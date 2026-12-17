@@ -26,6 +26,7 @@ class Runtime:
         self.calls = []
         self.before_return = lambda: None
         self.text = "我记下这个条件了。"
+        self.emotion = None
 
     def chat_supports_native_tools(self):
         return False
@@ -33,7 +34,10 @@ class Runtime:
     def call_chat_json(self, **kwargs):
         self.calls.append(kwargs)
         self.before_return()
-        return {"speech": self.text}
+        payload = {"speech": self.text}
+        if self.emotion is not None:
+            payload["emotion"] = self.emotion
+        return payload
 
 
 def service(path, clock, *, projection=False):
@@ -149,6 +153,81 @@ def test_client_conversation_cannot_impersonate_qq_scope(tmp_path):
     assert rows and all(json.loads(r["metadata_json"])["owner_source_scope"].startswith("private:desktop:")
                         for r in rows)
     assert not records(rig.memory, "private:owner")
+
+
+def test_terminal_history_after_reopen_is_exact_local_and_read_only(tmp_path):
+    rig = setup(tmp_path)
+    text = "合成蓝杯放在窗边"
+    sent = rig.client.post("/api/pet/chat", json={"text": text, "conversation_id": "terminal:日常"})
+    assert sent.status_code == 200
+    record(rig.memory, "不属于终端的QQ消息")
+    rig.client.post("/api/pet/chat", json={"text": "另一段合成对话", "conversation_id": "terminal:别处"})
+    reopened = setup(tmp_path)
+    path = "/api/pet/history"
+    with TestClient(reopened.app, base_url="http://127.0.0.1:9998") as client:
+        def read(**params):
+            return client.get(path, params={"session": "日常", **params})
+        before = reopened.memory.store.stats()
+        page = read()
+        assert page.status_code == 200 and page.headers["cache-control"] == "no-store"
+        assert [(row["role"], row["content"]) for row in page.json()["items"]] == [
+            ("user", text), ("assistant", sent.json()["reply"])]
+        assert read(session="从未使用").json() == {"ok": True, "items": [], "before": None}
+        assert reopened.memory.store.stats() == before and not reopened.runtime.calls and not reopened.sends
+        for headers in [{"Host": "example.org"}, {"Origin": "https://example.org"}, {"Sec-Fetch-Site": "cross-site"}]:
+            assert client.get(path, params={"session":"日常"}, headers=headers).status_code == 403
+        reopened.memory.store.forget(query=text, scope="private:master")
+        assert [r["role"] for r in read().json()["items"]] == ["assistant"]
+        reopened.bridge.master_user_ids = frozenset({"owner", "other"})
+        assert read().status_code == 503
+
+
+def test_terminal_history_pages_stay_stable_across_insert_and_exclude_unavailable_sources(tmp_path):
+    from shinku.api.pet import _desktop_conversation
+    rig = setup(tmp_path)
+    cid = _desktop_conversation("owner", "terminal:日常")
+    def add(number):
+        record(rig.memory, f"合成记录{number:02d}", kind="desktop", conversation=cid, mid=str(number))
+    for number in range(24):
+        add(number)
+    rig.memory.store.forget(query="合成记录02", scope="private:" + cid)
+    rig.memory.record_turn(conversation_id=cid, conversation_type="desktop", message_id="draft",
+                           role="assistant", text="无回执草稿", metadata={"requester_id":"owner"})
+    with rig.memory.store._connect() as conn:
+        conn.execute("UPDATE memory_events SET text='已折叠摘要' WHERE text='合成记录00'")
+    with TestClient(rig.app, base_url="http://127.0.0.1") as client:
+        def page(**params):
+            return client.get("/api/pet/history", params={"session":"日常", **params}).json()
+        newest = page()
+        assert [r["content"] for r in newest["items"]] == [f"合成记录{n:02d}" for n in range(4,24)]
+        add(24)
+        older = page(before=newest["before"])
+        assert [r["content"] for r in older["items"]] == ["合成记录01", "合成记录03"]
+        assert older["before"] is None and not rig.runtime.calls and not rig.sends
+
+
+def test_terminal_history_requires_retained_original_and_owner(tmp_path):
+    from shinku.api.pet import _desktop_conversation
+
+    rig = setup(tmp_path)
+    cid = _desktop_conversation("owner", "terminal:日常")
+    fact_command = "记住：合成规则使用白色方块"
+    record(rig.memory, fact_command, kind="desktop", conversation=cid, mid="original")
+    record(rig.memory, "合成他人消息", kind="desktop", conversation=cid, mid="other", sender="other")
+    record(rig.memory, "合成已过期消息", kind="desktop", conversation=cid, mid="expired")
+    record(rig.memory, "合成摘要", kind="desktop", conversation=cid, mid="condensed")
+    with rig.memory.store._connect() as conn:
+        conn.execute("UPDATE memory_events SET expires_at=? WHERE text='合成已过期消息'", (NOW - 1,))
+        conn.execute("UPDATE memory_events SET layer='summary' WHERE text='合成摘要'")
+    with TestClient(rig.app, base_url="http://127.0.0.1") as client:
+        def read(**params):
+            return client.get("/api/pet/history", params={"session": "日常", **params})
+        assert [r["content"] for r in read().json()["items"]] == [fact_command]
+        with rig.memory.store._connect() as conn:
+            conn.execute("UPDATE memory_facts SET text='已修正的合成事实' WHERE conversation_id=?", (cid,))
+        assert read().json()["items"] == []
+        assert read(before=-1).status_code == 400
+        assert read(before=2**63).status_code == 400
 
 
 def test_two_connections_restart_and_ttl_do_not_need_embedding_worker(tmp_path):
@@ -337,3 +416,113 @@ def test_large_or_future_source_does_not_truncate_conditions_into_context(tmp_pa
     assert not result["handles"]
     assert "omitted_recent_sources" in result["rendered"]
     assert "除非批准" not in result["rendered"] and "未来的记录" not in result["rendered"]
+
+
+def test_expression_state_machine_decay_hysteresis_temperament_and_transient_slot():
+    from shinku.expression_state import (
+        CharacterExpressionStateMachine,
+        normalize_emotion_tag,
+        normalize_turn_signal,
+    )
+
+    assert normalize_emotion_tag("傲娇") == "shy"
+    assert normalize_emotion_tag("blush/warm") == "shy"
+    assert normalize_emotion_tag("not_a_real_emotion") == ""
+
+    # 通道 A（确定性宿主事件）优先级高于模型 emotion，防止失败回复误显开心。
+    failed_sig = normalize_turn_signal(text="太好了！", model_emotion="happy", agent_status="failed")
+    assert failed_sig.source == "host_event" and failed_sig.tag == "helpless"
+
+    # 可插拔语义分类器槽：无模型 emotion 时生效，不依赖主回复 JSON 壳。
+    extracted_sig = normalize_turn_signal(
+        text="随便吧。",
+        model_emotion="",
+        semantic_extractor=lambda _text: "annoyed",
+    )
+    assert extracted_sig.source == "text_extractor" and extracted_sig.tag == "annoyed"
+
+    now = [100.0]
+    machine = CharacterExpressionStateMachine(clock=lambda: now[0])
+
+    # 角色性格调制：初见正向先落 smile，连续正向互动后升格为 happy。
+    first = machine.record_turn("conv:warm", text="真好", model_emotion="happy")
+    assert first.expression == "smile"
+    now[0] += 5.0
+    second = machine.record_turn("conv:warm", text="真好", model_emotion="happy")
+    assert second.expression == "happy"
+
+    # 瞬时演出槽：thinking 覆盖不污染长期情绪，到期后回落到底色 happy。
+    base_valence = second.valence
+    thinking = machine.record_host_event("conv:warm", "thinking")
+    assert thinking.expression == "thinking" and thinking.ttl_ms > 0
+    now[0] += 5.0
+    after_ttl = machine.snapshot("conv:warm")
+    assert after_ttl.expression == "happy" and after_ttl.ttl_ms == 0
+    assert after_ttl.valence < base_valence and after_ttl.valence > 0.4
+
+    # 最小保持时间 + 迟滞防抖：生气后短时间平淡回复不瞬间跳回 neutral；长时衰减后自然回落。
+    angry = machine.record_turn("conv:angry", text="知道了。", model_emotion="angry")
+    assert angry.expression == "angry"
+    now[0] += 1.0
+    still_angry_dwell = machine.record_turn("conv:angry", text="嗯。", model_emotion="neutral")
+    assert still_angry_dwell.expression == "angry"
+    now[0] += 4.0
+    still_angry_hysteresis = machine.record_turn("conv:angry", text="嗯。", model_emotion="neutral")
+    assert still_angry_hysteresis.expression == "angry"
+    now[0] += 600.0
+    decayed = machine.snapshot("conv:angry")
+    assert decayed.expression == "neutral"
+
+
+def test_pet_chat_passes_model_emotion_and_keeps_presentation_contract(tmp_path):
+    rig = setup(tmp_path)
+
+    # 1. 模型透传 emotion（正文无任何情绪关键词），验证完整穿透链路与 presentation 协议。
+    rig.runtime.text = "知道了。"
+    rig.runtime.emotion = "angry"
+    first = rig.client.post("/api/pet/chat", json={"text": "怎么了", "conversation_id": "expr-main"})
+    assert first.status_code == 200
+    body1 = first.json()
+    assert body1["expression"] == "angry" and body1["motion"] == "Angry" and body1["emotion"] == "angry"
+    assert body1["presentation"]["expression"] == "angry"
+    assert body1["presentation"]["source"] == "model_emotion"
+    assert body1["presentation"]["mood"] == "angry"
+
+    # 2. 同会话紧接一条平淡回复，状态机迟滞防抖保持连续情绪不瞬间归零。
+    rig.runtime.text = "嗯。"
+    rig.runtime.emotion = "neutral"
+    second = rig.client.post("/api/pet/chat", json={"text": "好吧", "conversation_id": "expr-main"})
+    assert second.status_code == 200
+    assert second.json()["expression"] == "angry"
+
+    # 3. 隔离会话 + 无模型 emotion 时走文本兜底，不串味其他会话。
+    rig.runtime.text = "笨蛋，才没有。"
+    rig.runtime.emotion = None
+    third = rig.client.post("/api/pet/chat", json={"text": "嘿", "conversation_id": "expr-other"})
+    assert third.status_code == 200
+    body3 = third.json()
+    assert body3["expression"] == "shy" and body3["presentation"]["source"] == "text_fallback"
+
+    # 4. 宿主拦截为失败回复时，宿主事件覆盖任何模型正面 emotion。
+    fail_dir = tmp_path / "fail"
+    fail_dir.mkdir()
+    rig_fail = setup(fail_dir)
+
+    def mutate_memory():
+        record(
+            rig_fail.memory,
+            "长材料。" * 500 + "但是旧约定取消了",
+            mid="long-expr-fail",
+            kind="private",
+            conversation="owner",
+        )
+
+    rig_fail.runtime.text = "太好了，全部顺利完成！"
+    rig_fail.runtime.emotion = "happy"
+    rig_fail.runtime.before_return = mutate_memory
+    fourth = rig_fail.client.post("/api/pet/chat", json={"text": "接着说", "conversation_id": "expr-fail"})
+    assert fourth.status_code == 200
+    body4 = fourth.json()
+    assert body4["agent_status"] == "failed"
+    assert body4["expression"] == "helpless"
+    assert body4["presentation"]["source"] == "host_event"

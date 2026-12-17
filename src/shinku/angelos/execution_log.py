@@ -125,7 +125,7 @@ def _bound_calls(scope, task, *, include_history=False):
     return calls
 
 
-def _original(host, task, call):
+def original_receipt(host, task, call):
     """从材料库取回执原件，返回 {'feedback','execution_status','state_updates'} 或 None。
 
     复用材料库的版本与摘要校验：只有与本次调用绑定、且内容未变的原件才返回。
@@ -202,7 +202,7 @@ def log_segments(host, cid, turn, call_id, *, include_history=False):
                          'status': 'pending_receipt', 'started': None, 'finished': None},
                 'segments': [], 'complete': False, 'unknown_fields': ['started', 'finished', 'exit_code']}
     redact = _redactor(host)
-    original = _original(host, task, call)
+    original = original_receipt(host, task, call)
     updates = {}
     feedback = ''
     if original:

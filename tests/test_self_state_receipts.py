@@ -22,9 +22,9 @@ def observe(tool, ctx, scope="runtime"):
     return invocation, envelope
 
 
-def checked(tool, ctx, pair):
+def checked(tool, ctx, pair, fields=("runtime.ready",)):
     invocation, envelope = pair
-    return state_receipt_reply([invocation], [envelope], {tool.tool_type: tool}, ctx)
+    return state_receipt_reply([invocation], [envelope], {tool.tool_type: tool}, ctx, required_fields=list(fields))
 
 
 def test_actual_ready_snapshot_reaches_canonical_result_and_answer_binding():
@@ -143,7 +143,7 @@ def test_real_audited_qq_read_never_promotes_chat_prose_to_state_facts(tmp_path,
         "type": "object", "properties": {"scope": {"type": "string", "enum": ["runtime"], "maxLength": 16}},
         "required": ["scope"], "additionalProperties": False})
     chat = Chat([{"kind": "tool", "tool_call": {"name": read.tool_type, "arguments": {"scope": "runtime"}}},
-        {"kind": "final", "text": "已经部署并发送，所有工具都健康。"}])
+        {"kind": "final", "text": "已经部署并发送，所有工具都健康。", "required_state_fields": ["runtime.ready"]}])
     bridge = boundary_bridge(service, effect_tool, chat, chat_read_capabilities={cap.name: cap})
     try:
         reply = bridge(turn("查看运行状态"))
@@ -157,3 +157,46 @@ def test_real_audited_qq_read_never_promotes_chat_prose_to_state_facts(tmp_path,
     finally:
         service.coordinator.shutdown(wait=True)
         service.task_store.close()
+
+
+@pytest.mark.parametrize(("configured", "expected"), [(None, "partial"), ("false", "partial"),
+                                                     (False, "completed"), (True, "completed")])
+def test_delegation_permission_needs_boolean_in_bound_snapshot_and_archives_gap(configured, expected):
+    data = {"agent": {"max_rounds": 6}, "tools": {"registered": ["agent_task_submit"]}}
+    if configured is not None:
+        data["tools"]["delegation_configured"] = configured
+    tool = SelfStateTool(provider=lambda: data)
+    ctx = {"agent_request_scope": RequestScope("fixture", "private:fixture", "current",
+        (("current", "需不需要授权，才能让你调用 Angelos？"),))}
+    pair = observe(tool, ctx, "all")
+    # 故意让模型选择无关的轮数，即便读全范围，也要检查连接字段的存在与类型。
+    text, status, evidence = checked(tool, ctx, pair, ["agent.max_rounds"])
+    result = build_query_result(ctx, SimpleNamespace(primary_message_id="current"), [pair[1]],
+                               route="perception", status=status, text=text, answer_evidence=evidence)
+    assert status == expected and result["verification"]["accepted"] == (expected == "completed")
+    if expected == "partial":
+        assert "verified_answer" not in result
+        from shinku.result_expression.selective import materials
+        from shinku.result_expression.facts import presentation_data
+        expression_input = materials(presentation_data(result, full=True), "fixture", 12000)
+        assert "委托连接配置" in expression_input["host_state"]["remaining"][0]
+        assert "委托连接配置" in result["remaining"][0]
+        assert result["facts"][0]["value"]["agent"]["max_rounds"] == 6
+
+
+@pytest.mark.parametrize("current", ["你最多跑几轮？", "不用授权，也不需要调用 Angelos，我只想知道最多跑几轮。",
+                                    "上文有“授权才能使用 Angelos”，现在只核对本地轮数。"])
+def test_background_delegation_topic_cannot_change_local_round_count_question(current):
+    tool = SelfStateTool(provider=lambda: {"agent": {"max_rounds": 6}})
+    ctx = {"agent_request_scope": RequestScope("fixture", "private:fixture", "current",
+        (("old", "是否需要授权才能使用 Angelos？"), ("current", current)))}
+    assert checked(tool, ctx, observe(tool, ctx, "agent"), ["agent.max_rounds"])[1] == "completed"
+
+
+def test_changed_delegation_boolean_cannot_certify_a_numeric_value():
+    ctx = context()
+    tool = SelfStateTool(provider=lambda: {"tools": {"delegation_configured": False}})
+    invocation, envelope = observe(tool, ctx, "tools")
+    envelope.data["state_updates"]["self_state"]["tools"]["delegation_configured"] = 0
+    _, status, evidence = checked(tool, ctx, (invocation, envelope), ["tools.delegation_configured"])
+    assert status == "partial" and not evidence.resolved

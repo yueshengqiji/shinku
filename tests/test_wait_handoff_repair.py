@@ -40,10 +40,26 @@ def test_wait_only_text_newlines_recovered_in_explicit_scope(discard):
     RAW_WAIT[:-1]+',"task_outcome":"completed"}', RAW_WAIT[:-1]+',"kind":"final"}',
     RAW_WAIT.replace('human_action_required', 'x'*121),
     RAW_WAIT.replace('"human_action_required"', '[]'),
+    RAW_WAIT[:-1]+',"task_notes":{}}', RAW_WAIT[:-1]+',"permissions":"all"}',
+    RAW_WAIT[:-1]+',"tool_calls":[]}', RAW_WAIT[:-1]+',"authorization":{}}',
+    RAW_WAIT[:-1]+',"reason":"other"}', RAW_WAIT[:-1]+',"text":"replacement"}',
+    RAW_WAIT.replace('human_action_required', r'human\naction'),
+    RAW_WAIT.replace('主管，', r'\u0000'),
 ])
 def test_wait_never_repairs_permissions_calls_metadata_truncation_or_quotes(raw):
     assert recover_final_text_json(raw) is None
     assert recover_final_text_json(raw, discard_task_metadata=True) is None
+
+
+@pytest.mark.parametrize('discard', [False, True])
+def test_wait_recovery_keeps_reason_and_input_size_boundaries(discard):
+    """只检验恢复边界；合法 JSON 仍交原解析器，不把大小拒绝解释成任务失败。"""
+    raw = RAW_WAIT.replace('human_action_required', 'x'*120)
+    expected = json.loads(raw, strict=False)
+    padded = raw + ' '*(256*1024-len(raw.encode('utf-8')))
+    assert recover_final_text_json(padded, discard_task_metadata=discard) == expected
+    assert recover_final_text_json(padded+' ', discard_task_metadata=discard) is None
+    assert recover_final_text_json(json.dumps(expected), discard_task_metadata=discard) is None
 
 
 def test_real_sdk_wait_retains_original_and_waits_without_extra_call(tmp_path):

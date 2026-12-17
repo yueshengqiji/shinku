@@ -10,13 +10,22 @@
 <link rel="stylesheet" href="/angelos/assets/app.css">
 <script defer src="/angelos/assets/editor.js"></script>
 <script defer src="/angelos/assets/usage.js"></script>
+<script defer src="/angelos/assets/presentation.js"></script>
 <script defer src="/angelos/assets/activity.js"></script>
 <script defer src="/angelos/assets/log-view.js"></script>
+<script defer src="/angelos/assets/history.js"></script>
+<script defer src="/angelos/assets/session-state.js"></script>
+<script defer src="/angelos/assets/history-controller.js"></script>
+<script defer src="/angelos/assets/model-selection.js"></script>
+<script defer src="/angelos/assets/artifact-view.js"></script>
+<script defer src="/angelos/assets/turn-view.js"></script>
+<script defer src="/angelos/assets/messages.js"></script>
 <script defer src="/angelos/assets/sessions.js"></script>
+<script defer src="/angelos/assets/notifications.js"></script>
+<script defer src="/angelos/assets/workspace.js"></script>
+<script defer src="/angelos/assets/context.js"></script>
 <script defer src="/angelos/assets/app.js"></script>
 <script defer src="/angelos/assets/layout.js"></script>
-<script defer src="/angelos/assets/context.js"></script>
-<script defer src="/angelos/assets/workspace.js"></script>
 </head>
 <body class="workbench-shell">
 <svg aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden"><defs>
@@ -49,7 +58,7 @@
 <main class="stage is-empty" id="stage">
   <div class="conversation-scroll" id="conversation-scroll" tabindex="0" aria-label="当前会话内容">
     <div class="empty-intro" id="empty-intro"><div class="eyebrow">ANGELOS / NEW CONVERSATION</div><h1>开始新的一天</h1><p>我们开始工作吧，主管</p></div>
-    <div class="chat-document" id="chat-document" hidden><div class="thread-heading"><div><h1 id="conversation-title"></h1><p id="conversation-caption"></p></div><span class="status-text" id="conversation-status"></span></div><div id="messages" aria-live="polite" aria-relevant="additions"></div></div>
+    <div class="chat-document" id="chat-document" hidden><div class="thread-heading"><div><h1 id="conversation-title"></h1><p id="conversation-caption"></p></div><span class="status-text" id="conversation-status"></span></div><section id="history-toolbar" class="history-toolbar" hidden aria-label="会话历史"><form id="history-search"><input id="history-query" type="search" placeholder="搜索提问" aria-label="搜索提问"><button>搜索</button><button type="button" id="history-clear">显示全部</button></form><div class="history-actions"><button id="history-more" type="button">加载更早记录</button><button id="history-reload" type="button" hidden>重新读取历史</button><span id="history-status" role="status"></span></div><div id="history-targets" class="history-targets"></div></section><div id="messages" aria-live="polite" aria-relevant="additions"></div></div>
   </div>
   <div class="composer-shell">
     <div id="tool-approvals" aria-live="polite"></div>
@@ -58,7 +67,7 @@
     <form class="composer" id="composer">
       <textarea id="message-input" aria-label="发送给 Angelos 的消息" placeholder="给 Angelos 一个任务，或从一个问题开始…" rows="1" maxlength="12000"></textarea>
       <div class="pending-files" id="pending-files"></div>
-      <div class="composer-actions"><button class="text-button button-icon" type="button" id="attach-file"><svg class="icon"><use href="#i-attach"/></svg>附件</button><button type="button" class="composer-workspace button-icon" data-workspace aria-label="切换当前工作区"><svg class="icon" style="width:13px;height:13px"><use href="#i-folder"/></svg><span id="composer-workspace"></span></button><span class="composer-hint" id="composer-hint">Enter 发送 / Shift + Enter 换行</span><button class="primary button-icon" id="send-message" disabled>发送<svg class="icon"><use href="#i-arrow"/></svg></button><button type="button" class="primary" id="stop-response" hidden>停止</button></div>
+      <div class="composer-actions"><button type="button" id="show-inputs" class="text-button">输入箱</button><button type="button" id="steer-input" class="text-button" hidden>插入当前任务</button><button class="text-button button-icon" type="button" id="attach-file"><svg class="icon"><use href="#i-attach"/></svg>附件</button><button type="button" class="composer-workspace button-icon" data-workspace aria-label="切换当前工作区"><svg class="icon" style="width:13px;height:13px"><use href="#i-folder"/></svg><span id="composer-workspace"></span></button><span class="composer-hint" id="composer-hint">Enter 发送 / Shift + Enter 换行</span><button class="primary button-icon" id="send-message" disabled>发送<svg class="icon"><use href="#i-arrow"/></svg></button><button type="button" class="text-button" id="query-progress" hidden>查看进度</button><button type="button" class="primary" id="stop-response" hidden>停止</button></div>
     </form>
     <div id="connection-error" role="alert" hidden></div>
     <div id="empty-workspace"><div class="new-workspace-line"><div class="directory"><svg class="icon muted"><use href="#i-folder"/></svg><div><strong id="empty-workspace-name"></strong><small class="mono" id="empty-workspace-path"></small></div></div><button class="text-button" data-workspace>更换工作区 ↗</button></div></div>
@@ -102,7 +111,7 @@
 <dialog id="workspace-dialog" aria-labelledby="workspace-title">
   <div class="dialog-header"><h2 id="workspace-title">工作区管理</h2><button class="dialog-close" data-close aria-label="关闭工作区">×</button></div>
   <div class="dialog-body"><p class="dialog-note">每个工作区有独立的会话列表、目录和工作说明。切换时保留各自的草稿。</p><input type="search" id="workspace-search" aria-label="搜索工作区" placeholder="搜索名称或目录"><div class="workspace-options" id="workspace-options"></div><div class="workspace-create-entry"><button id="show-create-workspace" class="button-icon"><svg class="icon"><use href="#i-plus"/></svg>创建工作区</button><button class="text-button" id="edit-workspace">编辑当前工作区</button></div>
-    <form id="workspace-form" class="workspace-form" hidden><div class="form-heading"><h3 id="workspace-form-title">新工作区</h3><button type="button" class="text-button" id="hide-workspace-form">收起</button></div><label class="field"><span>工作区名称</span><input id="workspace-name" placeholder="例如：网站项目" required maxlength="60"></label><label class="field"><span>本地目录</span><input id="workspace-path" class="mono" placeholder="例如：/home/user/projects/website" maxlength="500"><button type="button" id="browse-workspace">浏览目录…</button><small id="workspace-picker-status" role="status"></small><small>可留空；目录须在本机存在。工具访问仍遵守已有权限。</small></label><label class="field"><span>工作区说明</span><textarea id="workspace-description" rows="2" placeholder="这个工作区主要做什么，有哪些固定要求…" maxlength="2000"></textarea></label><p id="workspace-error" class="inline-error" hidden></p><div class="form-actions"><button type="button" id="cancel-workspace-form">取消</button><button class="primary" id="save-workspace">创建并进入</button></div></form>
+    <form id="workspace-form" class="workspace-form" hidden><div class="form-heading"><h3 id="workspace-form-title">新工作区</h3><button type="button" class="text-button" id="hide-workspace-form">收起</button></div><label class="field"><span>工作区名称</span><input id="workspace-name" placeholder="例如：网站项目" required maxlength="60"></label><label class="field"><span>本地目录</span><input id="workspace-path" class="mono" placeholder="例如：/home/user/projects/website" maxlength="500"><button type="button" id="browse-workspace">浏览目录…</button><small id="workspace-picker-status" role="status"></small><small>可留空；目录须在本机存在。工具访问仍遵守已有权限。</small></label><label class="field"><span>工具访问</span><select id="workspace-access"><option value="inherit">跟随当前权限档位</option><option value="read_only">只读</option></select></label><label class="field"><span>工作区说明</span><textarea id="workspace-description" rows="2" placeholder="这个工作区主要做什么，有哪些固定要求…" maxlength="2000"></textarea></label><p id="workspace-error" class="inline-error" hidden></p><div class="form-actions"><button type="button" id="cancel-workspace-form">取消</button><button class="primary" id="save-workspace">创建并进入</button></div></form>
   </div><div class="dialog-footer"><small>工作区与会话保存在本机</small><button data-close>完成</button></div>
 </dialog>
 <dialog id="workspace-delete-dialog" aria-labelledby="workspace-delete-title">
@@ -110,6 +119,8 @@
   <div class="dialog-body"><p>删除「<strong id="workspace-delete-name"></strong>」？</p><p class="dialog-note" id="workspace-delete-note"></p><p class="dialog-note">只移除工作区登记，不删除磁盘上的目录和文件。历史任务、附件和执行记录保留。</p><p id="workspace-delete-error" class="inline-error" role="alert" hidden></p></div>
   <div class="dialog-footer"><button id="cancel-workspace-delete">取消</button><button id="confirm-workspace-delete" class="workspace-delete">确认删除</button></div>
 </dialog>
+<dialog id="artifact-dialog" aria-labelledby="artifact-title"><div class="dialog-header"><h2 id="artifact-title">原交付副本</h2><button class="dialog-close" data-close aria-label="关闭交付副本">×</button></div><div class="dialog-body"><p id="artifact-note" role="status"></p><div id="artifact-list"></div><pre id="artifact-preview" hidden></pre></div></dialog>
+<dialog id="inputs-dialog" aria-labelledby="inputs-title"><div class="dialog-header"><h2 id="inputs-title">会话输入箱</h2><button data-close class="dialog-close" aria-label="关闭输入箱">×</button></div><div id="input-rows" class="dialog-body"></div></dialog>
 <dialog id="context-dialog" class="context-dialog" aria-labelledby="context-title"><div class="dialog-header"><h2 id="context-title">会话资料</h2><button class="dialog-close" data-close aria-label="关闭会话资料">×</button></div><div class="dialog-body"><section class="context-section"><h3>工作区<button class="text-button" id="context-workspace">管理 ↗</button></h3><p id="context-workspace-name"></p><p id="context-path" class="mono" style="margin-top:5px"></p><p id="context-description" style="margin-top:10px"></p></section><section class="context-section"><h3>参考资料<button class="text-button" id="context-attach">添加文件 ＋</button></h3><div id="context-resources"></div></section><section class="context-section"><h3>会话产物</h3><div id="context-artifacts"></div></section><section class="context-section"><h3>执行记录<button class="text-button" id="task-control" hidden>取消任务</button></h3><div id="context-records"></div></section><section class="context-section"><h3>会话名称<button class="text-button" id="context-rename">重命名</button></h3><p id="context-conversation-name"></p></section></div></dialog>
 <div id="usage-popover" popover="auto" role="dialog" aria-labelledby="usage-title">
   <div class="usage-popover-heading"><strong id="usage-title">用量统计</strong><button popovertarget="usage-popover" popovertargetaction="hide" aria-label="关闭用量统计">×</button></div>

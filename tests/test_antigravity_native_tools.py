@@ -68,6 +68,28 @@ class AntigravityProviderPolicyTests(unittest.TestCase):
             "127.0.0.1:8317:gemini-3.8-flash-high",
         )
 
+    def test_verified_console_route_survives_reload_only_for_exact_url_and_model(self) -> None:
+        from shinku.api.model_runtime import RuntimeModelServiceConfig
+
+        base = "http://127.0.0.1:7888/v1"
+        model = "test-verified"
+        config = RuntimeModelServiceConfig.from_agent_config(SimpleNamespace(), {
+            "SHINKU_CHAT_VERIFIED_TOOL_ROUTES": f"{base}|{model}"
+        })
+        with mock.patch.dict(os.environ):
+            for url, selected, protocol, expected in (
+                (base, model, "openai", True), (base, "another", "openai", False),
+                (base + "/other", model, "openai", False), (base.replace("7888", "7890"), model, "openai", False),
+                (base, model, "anthropic", False), (base + "/", model, "openai", True),
+            ):
+                settings = ModelServiceSettings(provider_id="openai_compatible", protocol=protocol,
+                    base_url=url, chat_model=selected, api_key="test-only", use_for_vision=False)
+                apply_model_service_settings(config, settings)
+                config.sync_to_environment()
+                self.assertEqual(os.environ["SHINKU_NATIVE_TOOL_PROVIDER_ALLOWLIST"],
+                                 "127.0.0.1:7888:test-verified" if expected else "")
+                self.assertEqual(os.environ["SHINKU_ENABLE_NATIVE_TOOL_DECISION"], "true" if expected else "false")
+
     def test_custom_provider_without_native_tools_stays_disabled(self) -> None:
         config = SimpleNamespace(
             ENABLE_NATIVE_TOOL_DECISION=True,

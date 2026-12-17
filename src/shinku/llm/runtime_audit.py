@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from .runtime_types import client_protocol
+
 import hashlib
 import json
 import threading
@@ -277,10 +279,7 @@ class RuntimeAuditMixin:
                 "ts": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
                 "prompt_cache_key": str(prompt_cache_key or ""),
                 "model": str(getattr(bundle, "model", "") or ""),
-                "protocol": str(
-                    getattr(bundle.client, "_shinku_protocol", getattr(bundle.client, "protocol", ""))
-                    or ""
-                ),
+                "protocol": client_protocol(bundle.client),
                 "stream": bool(stream),
                 "json_mode": bool(json_mode),
                 "message_count": len(messages),
@@ -399,10 +398,7 @@ class RuntimeAuditMixin:
     def _wants_cache_hints(self, bundle: ModelBundle) -> bool:
         if not _flag(self._env("PROMPT_CACHE_HINTS_ENABLED", "1"), True):
             return False
-        protocol = str(
-            getattr(bundle.client, "_shinku_protocol", getattr(bundle.client, "protocol", ""))
-            or ""
-        ).strip().lower()
+        protocol = client_protocol(bundle.client)
         if protocol != "openai":
             return False
         if _flag(self._env("PROMPT_CACHE_HINTS_FORCE", "0"), False):

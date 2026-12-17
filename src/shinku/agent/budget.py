@@ -67,11 +67,15 @@ class TaskBudget:
     profile: str = "legacy"
     last_reservation: int = 0
     rejected_reservation: int = 0
+    # 本任务明确用户限制独立于宿主持续/有限档位；只能收紧，不能扩大全局额度。
+    request_max_tools: int | None = None
     _lock: Any = field(default_factory=threading.RLock, repr=False)
     _depth: int = field(default=0, repr=False)
     _started: float = field(default=0.0, repr=False)
 
     def __post_init__(self):
+        if self.request_max_tools is not None and (type(self.request_max_tools) is not int or self.request_max_tools < 0):
+            raise ValueError("invalid_request_tool_limit")
         # 只有可信宿主可用四个null选择持续计量；既不以超大数字伪装无限，
         # 也不允许半损坏的预算悄悄扩大。旧有限档位仍严格校验。
         caps = (self.max_requests, self.max_tokens, self.max_tools, self.max_active_seconds)
@@ -185,9 +189,28 @@ class TaskBudget:
         with self._lock:
             if self.stop_reason():
                 self._deny(self.reason)
-            if self.max_tools is not None and self.tools >= self.max_tools:
+            if self.tool_remaining() == 0:
                 self._deny("task_tool_budget_exhausted")
             self.tools += 1
+
+    def restrict_tools(self, limit):
+        """仅可信宿主接纳边界调用；0表示只允许答复，模型字段不能解除限制。"""
+        if type(limit) is not int or limit < 0:
+            raise ValueError('invalid_request_tool_limit')
+        with self._lock:
+            self.request_max_tools = limit if self.request_max_tools is None else min(self.request_max_tools, limit)
+
+    def tool_remaining(self):
+        with self._lock:
+            caps = [v for v in (self.max_tools, self.request_max_tools) if v is not None]
+            return max(0, min(caps) - self.tools) if caps else None
+
+    def tool_usage(self):
+        """给模型和界面的小投影；包含失败调用，不能用截断回执列表重新计数。"""
+        with self._lock:
+            return {'source': 'host_task_budget', 'tools': self.tools, 'remaining': self.tool_remaining(),
+                    'host_max_tools': self.max_tools, 'request_max_tools': self.request_max_tools,
+                    'scope': 'cumulative_task_including_failed_calls'}
 
     def snapshot(self):
         with self._lock:
@@ -200,7 +223,7 @@ class TaskBudget:
                 "profile": self.profile, "managed": self.managed, "stage": self.stage(),
                 "last_reservation": self.last_reservation,
                 "rejected_reservation": self.rejected_reservation,
-            }
+            } | ({'request_max_tools': self.request_max_tools} if self.request_max_tools is not None else {})
 
     def absorb_prior(self, snapshot):
         """Merge a HOST ledger on explicit semantic continuation, never model notes."""
@@ -209,6 +232,12 @@ class TaskBudget:
                 self.reason = self.reason or "task_budget_snapshot_invalid"
             return
         with self._lock:
+            if 'request_max_tools' in snapshot:
+                limit = snapshot['request_max_tools']
+                if type(limit) is not int or limit < 0:
+                    self.reason = self.reason or 'task_budget_snapshot_invalid'
+                else:
+                    self.restrict_tools(limit)
             def valid(key, val, *, limit=False):
                 if key in {"active_seconds", "max_active_seconds"}:
                     numeric = type(val) in (int, float) and math.isfinite(val)

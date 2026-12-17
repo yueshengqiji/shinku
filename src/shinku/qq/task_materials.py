@@ -77,7 +77,9 @@ def sources_for_turn(turn, task, context):
             else:
                 sources.append(MaterialSource(source_id, "image", {"data_url": model_item["data_url"]},
                     provenance={"message_id": provenance["source_message_id"], "sender_id": provenance["source_sender_id"],
-                                "relation": provenance["reference_kind"]}))
+                                "relation": provenance["reference_kind"],
+                                **({"filename": item.reference} if turn.conversation_type == "desktop"
+                                   and item.source_kind == "terminal" else {})}))
     for message in turn.messages:
         if str(getattr(message, "sender_id", "")) != requester:
             continue

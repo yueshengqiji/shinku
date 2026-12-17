@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .runtime_types import client_protocol
+
 from dataclasses import dataclass, replace
 from typing import Any, Callable
 
@@ -87,6 +89,54 @@ def build_payload(
         if deps.is_anthropic(bundle):
             raise NativeProtocolError("native_history_protocol_unsupported")
         messages.extend(validate_native_messages(native_history))
+    from .call_recovery import active_recovery
+    recovery = active_recovery()
+    is_empty_retry = (
+        recovery is not None
+        and getattr(recovery, "prompt_jitter", True)
+        and getattr(recovery, "last_failure", None) == "output_empty"
+        and getattr(recovery, "empty_retry_count", 0) > 0
+    )
+    if is_empty_retry:
+        # 扰动重试 1：打破贪婪采样导致的空返回确定性死循环，适度提升温度
+        temperature = min(0.95, max(0.2, temperature + 0.1 * getattr(recovery, "empty_retry_count", 1)))
+        # 扰动重试 2：向消息尾部注入引导提示，打破模型的空白拒答状态
+        if messages:
+            empty_count = getattr(recovery, "empty_retry_count", 1)
+            if empty_count == 1:
+                jitter_text = (
+                    "\n\n[宿主提示：上一轮尝试模型输出了空内容。请勿输出空白；"
+                    "请直接根据已有上下文与工具执行情况继续推进任务，给出下一步工具调用或最终答复。]"
+                )
+            else:
+                jitter_text = (
+                    "\n\n[宿主提示：再次检测到空白返回。严禁输出空白；"
+                    "若工具执行遇到阻碍或缺少参数，请直接向用户说明当前进展、遇到的阻塞原因及后续建议。]"
+                )
+            last_msg = messages[-1]
+            role = last_msg.get("role")
+            if role == "tool" and isinstance(last_msg.get("content"), str):
+                messages[-1] = {**last_msg, "content": last_msg["content"] + jitter_text}
+            elif role == "user":
+                if isinstance(last_msg.get("content"), str):
+                    messages[-1] = {**last_msg, "content": last_msg["content"] + jitter_text}
+                elif isinstance(last_msg.get("content"), list):
+                    new_parts = []
+                    appended = False
+                    for item in last_msg["content"]:
+                        if isinstance(item, dict) and item.get("type") == "text" and not appended:
+                            new_parts.append({**item, "text": item.get("text", "") + jitter_text})
+                            appended = True
+                        else:
+                            new_parts.append(item)
+                    if not appended:
+                        new_parts.append({"type": "text", "text": jitter_text.strip()})
+                    messages[-1] = {**last_msg, "content": new_parts}
+            elif role == "assistant":
+                messages.append({"role": "user", "content": jitter_text.strip()})
+            else:
+                if isinstance(last_msg.get("content"), str):
+                    messages[-1] = {**last_msg, "content": last_msg["content"] + jitter_text}
     payload: dict[str, Any] = {
         "model": bundle.model,
         "temperature": temperature,
@@ -121,6 +171,10 @@ def build_payload(
         deps.ensure_json_hint(messages)
     if normalized_tools and should_send_native_tools:
         payload["tools"] = normalized_tools
+        from .response_protocol import single_tool_call_required
+        if single_tool_call_required() and not deps.is_anthropic(bundle):
+            # QQ 单决策入口拒绝批量调用，线路也显式声明；宿主仍校验回包，不能只信上游。
+            payload['parallel_tool_calls'] = False
         deps.add_metric("native_tool_decision_sent")
         if normalized_tool_choice:
             payload["tool_choice"] = normalized_tool_choice
@@ -197,9 +251,7 @@ def coerce_system_blocks(value: Any) -> list[str]:
 
 
 def is_anthropic(bundle: ModelBundle) -> bool:
-    protocol = str(getattr(bundle.client, "_shinku_protocol", getattr(bundle.client, "protocol", "")) or "").strip().lower(
-    )
-    return protocol == "anthropic"
+    return client_protocol(bundle.client) == "anthropic"
 
 
 def supports_multi_system(bundle: ModelBundle) -> bool:
@@ -208,11 +260,7 @@ def supports_multi_system(bundle: ModelBundle) -> bool:
         OpenAI 兼容端（含 DeepSeek、Ollama）可以保住第一条 system 稳定、
         后面再补运行期规则。未知协议沿用单条回退。
         """
-    protocol = str(
-        getattr(bundle.client, "_shinku_protocol", getattr(bundle.client, "protocol", ""))
-        or ""
-    ).strip().lower()
-    return protocol in {"openai", "ollama"}
+    return client_protocol(bundle.client) in {"openai", "ollama"}
 
 
 def wants_stream_usage(bundle: ModelBundle, *, deps: RuntimePayloadDependencies) -> bool:

@@ -98,6 +98,12 @@ def test_long_result_retains_raw_and_omitted_middle_is_retrievable(materials):
         fetched += page['content']; offset += page['returned_chars']; left -= page['returned_chars']
     assert 'MIDDLE_EVIDENCE' in fetched
     assert all(r['provided'] for r in active.store.read_receipts(active.task))
+    source = raw['state_updates']['stdout']
+    cursor = span['next_read']
+    assert active.read(ref, **cursor, length=80)['content'] == source[cursor['offset']:cursor['offset'] + 80]
+    targeted = active.read(ref, find='MIDDLE_EVIDENCE', length=64)
+    assert targeted['matches'] == [{'field': 'stdout', 'offset': source.index('MIDDLE_EVIDENCE')}]
+    assert 'MIDDLE_EVIDENCE' in targeted['content']
     assert result == original
     assert len(text) < len(result.model_feedback) + 1000
 
@@ -256,7 +262,8 @@ def test_trimmed_feedback_and_large_stderr_keep_failure_state(materials, status)
     assert view['data']['state_updates']['returncode'] == (0 if status == 'ok' else 7)
 
 
-def test_sdk_loop_receives_preview_then_reads_middle_without_reexecution(tmp_path, monkeypatch):
+@pytest.mark.parametrize('by_word', [False, True])
+def test_sdk_loop_receives_preview_then_reads_middle_without_reexecution(tmp_path, monkeypatch, by_word):
     """真实服务/SDK协议和材料读取；命令适配器是合成夹具，不证明模型决策质量。"""
     from shinku.agent_runtime.demo import demo_service
     from shinku.agent_runtime import AgentTurnRequest
@@ -308,6 +315,10 @@ def test_sdk_loop_receives_preview_then_reads_middle_without_reexecution(tmp_pat
             view = receipt(text)['output_preview']; span = view['omitted_ranges']['stdout']
             name, args = 'task_material_read', {'reference': view['material_reference']['reference'],
                 'offset': span['offset'], 'length': min(span['length'], view['page_chars'])}
+            if by_word:
+                fn = next(spec['function'] for spec in payload['tools'] if spec['function']['name'] == name)
+                assert {'find', 'field', 'limit', 'version'} <= fn['parameters']['properties'].keys()
+                args = {'reference': args['reference'], 'find': 'MIDDLE_EVIDENCE', 'length': 100}
         else:
             assert count == 3 and shell.calls == 1, ('unexpected requests', count, shell.calls)
             latest = [m for m in payload['messages'] if m['role'] == 'tool'][-1]
@@ -325,6 +336,8 @@ def test_sdk_loop_receives_preview_then_reads_middle_without_reexecution(tmp_pat
             raise
     try:
         with native_sdk(checked) as (runtime, calls):
+            from shinku.llm.runtime_types import ProviderToolProfile
+            runtime._tool_profile = lambda bundle: ProviderToolProfile(supports_native_tools=True)
             service.executor.profile = replace(service.executor.profile, runtime=runtime,
                 runtime_meters_budget=True, native_tool_history=True)
             port = ServiceHost(service, requester='owner').port('one')
@@ -337,6 +350,8 @@ def test_sdk_loop_receives_preview_then_reads_middle_without_reexecution(tmp_pat
             assert task['budget']['tools'] == 2
             records = service.materials.read_receipts(task)
             assert len(records) == 1 and records[0]['provided'] is True
+            if by_word:
+                assert records[0]['returned_chars'] == 100 and records[0]['field'] == 'stdout'
             ref = task['tool_calls'][0]['material_reference']['reference']
             source = service.materials.resolve(ref, task=task, still_authorized=lambda: True)
             assert source['state_updates']['stdout'] == long_output()

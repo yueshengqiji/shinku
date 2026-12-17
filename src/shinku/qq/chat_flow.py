@@ -19,6 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Callable, TYPE_CHECKING
 
+from .cards import with_forward_notes
 from .visual_continuity import VISUAL_REACTION_WINDOW_SECONDS, is_short_visual_reaction
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -368,7 +369,7 @@ class ChatFlowController:
             current_modes = _companionship_modes(final_text)
             companionship_modes.append(",".join(current_modes))
             self._states[key] = _FlowState(
-                last_user_text=str(getattr(turn, "combined_text", "") or "").strip(),
+                last_user_text=with_forward_notes(str(getattr(turn, "combined_text", "") or "").strip(), turn.messages),
                 last_assistant_text=(str(final_text or "").strip()[:1200] + "（节选）"
                     if len(str(final_text or "").strip()) > 1200 else str(final_text or "").strip()),
                 last_sender_id=sender_id,

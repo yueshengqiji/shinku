@@ -37,7 +37,7 @@ def test_td04_td05_real_state_read_stays_foreground_and_has_no_execution_catalog
     read = SelfStateTool(provider=lambda: {"runtime": {"ready": True}, "tools": {"registered": [tool.tool_type]}})
     svc.executor.tool_host.registry.register(read)
     cap = state_capability()
-    chat = Chat([invoke(read.tool_type, scope="runtime"), {"kind": "final", "text": "运行状态显示已就绪。"}])
+    chat = Chat([invoke(read.tool_type, scope="runtime"), {"kind": "final", "text": "运行状态显示已就绪。", "required_state_fields": ["runtime.ready"]}])
     bridge = boundary_bridge(svc, tool, chat, chat_read_capabilities={cap.name: cap})
     try:
         result = bridge(turn("看看运行状态"))

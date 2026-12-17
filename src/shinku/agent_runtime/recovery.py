@@ -139,7 +139,7 @@ class TaskRecoveryGate:
         if (current.get("revision"), current.get("execution_attempt")) != (
                 task.get("revision"), task.get("execution_attempt")):
             raise AgentBoundaryError("task_version_conflict")
-        reasons, checks = [], []
+        reasons, checks, input_refreshes, material_issues = [], [], [], []
         result = current.get("execution_result")
         if result and current.get("status") == "completed":
             from shinku.result_expression.facts import validate_result
@@ -188,9 +188,22 @@ class TaskRecoveryGate:
                         if item.get("required", True) and item.get("complete") is not True:
                             reasons.append("recovery_required_material_incomplete")
                     except AgentBoundaryError as exc:
+                        refresh = None
+                        if exc.code == 'material_source_expired_or_revoked':
+                            hook = getattr(self.materials, 'recoverable_input', None)
+                            if callable(hook):
+                                try:
+                                    refresh = hook(item['reference'], task=current, still_authorized=still_authorized)
+                                except AgentBoundaryError as validation:
+                                    exc = validation
+                        if refresh:
+                            input_refreshes.append(refresh)
+                            continue
                         from .reply_delivery import delivery_turn
                         if item.get('required', True) or delivery_turn(context) is None:
                             reasons.append(exc.code)
+                            material_issues.append({'source_id': item.get('source_id', ''),
+                                'reference': item.get('reference', ''), 'kind': item.get('kind', ''), 'reason': exc.code})
                         # 可选历史失效不妨碍当前任务恢复；后续读取仍重验引用和权限，
                         # 原材料缺口保留，不伪造完整读取或绕过必需资料门。
         calls = current.get("tool_calls", [])
@@ -228,10 +241,14 @@ class TaskRecoveryGate:
                 session = receipt.get("execution_session") if isinstance(receipt, Mapping) else None
                 if isinstance(session, Mapping) and call.get("status") in {'ok', 'error'} and call.get("executed") is not False:
                     proof = latest_sessions.get(session_key(call, session), call)
-                from .recovery_observations import observe_process, changed_file_observation
+                from .recovery_observations import observe_process, changed_file_observation, verified_read_result
                 bound_context = {**context, "agent_task_state": current}
                 proof, observation = observe_process(proof, handler, bound_context)
                 reason = _effect_reason(proof, handler, bound_context)
+                read_verified = reason == "recovery_effect_class_unknown" and verified_read_result(
+                    proof, handler, bound_context, materials=self.materials, still_authorized=still_authorized)
+                if read_verified:
+                    reason = ""
                 revalidation = changed_file_observation(proof, handler, bound_context) if reason == 'recovery_effect_unconfirmed' else None
                 if revalidation:
                     reason = ''
@@ -240,7 +257,8 @@ class TaskRecoveryGate:
                 checks.append({"invocation_id": call.get("id", ""), "tool": call.get("name", ""),
                     "call_fingerprint": call.get("call_fingerprint", ""),
                     "receipt_invocation_id": proof.get("id", ""),
-                    "status": "review_required" if reason else "preserve_effect_recheck_required" if revalidation else "repeatable_read" if repeatable_read(handler)
+                    "status": "review_required" if reason else "preserve_read_result" if read_verified
+                        else "preserve_effect_recheck_required" if revalidation else "repeatable_read" if repeatable_read(handler)
                         else "not_executed" if call.get("executed") is False else "preserve_effect",
                     "reason": reason,
                     **({'observation': observation} if observation else {}),
@@ -254,12 +272,15 @@ class TaskRecoveryGate:
             "reason": reasons[0] if reasons else "", "reasons": list(dict.fromkeys(reasons)),
             "task_id": current["task_id"], "attempt": current["execution_attempt"], "version": current["revision"],
             "mode": mode, "checks": checks, "checks_hash": canonical_hash(checks),
+            'input_material_refreshes': input_refreshes, 'material_issues': material_issues,
             "automatic_execution": False, "automatic_send": False}
 
 
 def require_continuable(review):
     if review["status"] != "continuable":
-        raise AgentBoundaryError(review.get("reason") or "recovery_review_required")
+        error = AgentBoundaryError(review.get("reason") or "recovery_review_required")
+        error.material_issues = review.get('material_issues', [])
+        raise error
 
 
 def record_recovery(task, review, *, request_key, reason):
@@ -272,6 +293,8 @@ def record_recovery(task, review, *, request_key, reason):
         "original_stop_reason": task.get("stop_reason") or task.get("notes", {}).get("blocker") or "",
         "budget_stop_reason": task.get("budget", {}).get("reason", ""), "recovery_reason": reason,
         "mode": review["mode"], "checks_hash": review["checks_hash"]}]
+    if review.get('input_material_refreshes'):
+        task['recovery_history'][-1]['input_material_refreshes'] = review['input_material_refreshes']
     observations = [{'invocation_id': row['invocation_id'], **row['observation']}
                     for row in review.get('checks', []) if row.get('observation')]
     if observations:

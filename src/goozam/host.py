@@ -10,14 +10,14 @@ from types import SimpleNamespace
 
 from shinku.agent.task_state import AgentTaskStore
 from shinku.agent_memory.service import checked_result
-from shinku.agent_runtime import AgentExecutor, AgentService, ExecutionGrant, ExecutionProfile
+from shinku.agent_runtime import ExecutionGrant, ExecutionProfile
 from shinku.agent_runtime.contracts import canonical_hash
 from shinku.agent_runtime.materials import TaskMaterialStore
 from shinku.angelos.app import create_angelos_app
-from shinku.angelos.host import ServiceHost
+from shinku.angelos.host_assembly import assemble_host, HostResources
+from shinku.angelos.host_lifecycle import HostLifetime, HostShutdownError
 from shinku.angelos.permissions import PermissionControls, require_unprivileged
 from shinku.angelos.task_continuity import workspace_binding, task_turn, turn_workspace
-from shinku.hosts.tool_host import ToolHost
 from shinku.tasks.coordinator import AgentTaskCoordinator
 from shinku.tools.execution import ExecutionPolicy
 from shinku.tools.registry import ToolRegistry
@@ -28,6 +28,60 @@ from shinku.plugins.manager import PluginManager
 from .plugin import Controls, GoozmaPlugin
 from .learning import LearningStore
 from .sandbox import plain_tree
+
+
+def _experiment_page(raw):
+    """只改稳定 DOM 节点的内容；文案更新不应抹掉实验身份，节点缺失则显式失败。"""
+    from html.parser import HTMLParser
+    offsets, total = [], 0
+    for line in raw.splitlines(keepends=True):
+        offsets.append(total)
+        total += len(line)
+    edits, found = [], {}
+    class Identity(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=False)
+            self.stack = []
+        def position(self):
+            row, column = self.getpos()
+            return offsets[row - 1] + column
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            start = self.position()
+            key = None
+            sidebar = any(a.get('id') == 'sidebar' for _, a, _, _ in self.stack)
+            brand = any('brand' in a.get('class', '').split() for _, a, _, _ in self.stack)
+            if tag == 'title':
+                key = 'title'
+            elif sidebar and brand and tag == 'span':
+                key = next((name for name in ('wordmark', 'eyebrow') if name in attrs.get('class', '').split()), None)
+            elif tag == 'button' and attrs.get('id') == 'settings-button':
+                found['settings'] = found.get('settings', 0) + 1
+                edits.append((start, start, '<a href="/angelos/goozma" style="color:#78b7ff;padding:6px;border:1px solid #666;text-decoration:none">Goozma 插件</a>'))
+            if tag not in {'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'}:
+                self.stack.append((tag, attrs, key, start + len(self.get_starttag_text())))
+        def handle_startendtag(self, tag, attrs):
+            before = len(self.stack)
+            self.handle_starttag(tag, attrs)
+            del self.stack[before:]
+        def handle_endtag(self, tag):
+            index = next((i for i in range(len(self.stack) - 1, -1, -1) if self.stack[i][0] == tag), None)
+            if index is None:
+                return
+            _, _, key, start = self.stack[index]
+            del self.stack[index:]
+            if key:
+                found[key] = found.get(key, 0) + 1
+                edits.append((start, self.position(), {'title': 'Angelos2 / goozam 离线实验',
+                    'wordmark': 'ANGELOS2', 'eyebrow': 'GOOZAM<br>离线实验'}[key]))
+    parser = Identity()
+    parser.feed(raw)
+    parser.close()
+    if found != {'settings': 1, 'title': 1, 'wordmark': 1, 'eyebrow': 1}:
+        raise ValueError('goozam_experiment_identity_unavailable')
+    for start, end, content in sorted(edits, reverse=True):
+        raw = raw[:start] + content + raw[end:]
+    return raw
 
 
 class TaskSources:
@@ -99,17 +153,55 @@ def experiment(root, runtime, *, profile=None):
             # 不是已批准的真实模型费用额度，网络仍由沙箱完全隔断。
             budget_limits={'max_requests': 12, 'max_tools': 8, 'max_tokens': 600000,
                            'max_active_seconds': 60})
-    tasks = AgentTaskStore(data / 'tasks.sqlite3')
-    coordinator = AgentTaskCoordinator(state_path=data / 'workers.sqlite3', max_workers=1)
-    try:
-        service = AgentService(executor=AgentExecutor(ToolHost(registry),
-            profile or ExecutionProfile(runtime, profile_id='goozam-explicit-runtime')),
-            authorize=authorize, task_store=tasks, coordinator=coordinator,
-            material_store=TaskMaterialStore(tasks), recovery_enabled=False)
-        host = ServiceHost(service, requester=requester, diagnostic_units=(),
-            reasoning_path=data / 'reasoning.sqlite3', memory_root=data / 'memory',
-            permissions=PermissionControls(data / 'permissions.json', default='he'))
-        app = create_angelos_app(root / 'data', host=host)
+    with HostLifetime() as lifetime:
+        tasks = lifetime.own('tasks', AgentTaskStore(data / 'tasks.sqlite3'))
+        coordinator = AgentTaskCoordinator(state_path=data / 'workers.sqlite3', max_workers=1)
+        lifetime.own('coordinator', coordinator, lambda: coordinator.shutdown(wait=True))
+        # 插件在授权构造期需要 memory/原目录；其所有权先登记在独立容器，任何
+        # 构造失败均可关闭。成功后工厂明确先关闭插件，再释放 host 的观察资源。
+        plugin_resources = HostResources()
+        def plugin_binding(host, original_authorize):
+            nonlocal learning, controls, plugin, manager
+            learning = LearningStore(root / 'learning', TaskSources(host))
+            controls = Controls(root / 'learning')
+            plugin = GoozmaPlugin()
+            manager = plugin_resources.own('goozma', PluginManager(PluginContext(
+                host_id='angelos2', instance_id=requester, state_root=root / 'learning',
+                services={'goozam_learning': learning, 'goozam_controls': controls, 'agent_memory': host.memory}),
+                [PluginDefinition(PluginManifest('goozma', version='experimental-1', hosts=('angelos2',)),
+                                  factory=lambda: plugin)]))
+            manager.register_tools(registry)
+            if manager.diagnostics()['plugins'][0]['status'] != 'active':
+                raise RuntimeError('goozam_plugin_activation_failed')
+            # C3 权限收缩之后只为首次提交附加可选建议；不在发布后覆盖授权入口。
+            from .delivery import experience_materials
+            def with_experience(scope, task, operation):
+                grant = original_authorize(scope, task, operation)
+                if grant is None or operation != 'submit':
+                    return grant
+                sources, gaps = experience_materials(host, plugin, scope, task, grant)
+                return replace(grant, material_sources=(*grant.material_sources, *sources),
+                               material_gaps=(*grant.material_gaps, *gaps))
+            return with_experience
+        learning = controls = plugin = manager = None
+        try:
+            host = assemble_host(tool_registry=registry,
+                profile=profile or ExecutionProfile(runtime, profile_id='goozam-explicit-runtime'),
+                authorize=authorize, task_store=tasks, coordinator=coordinator,
+                service_options={'material_store': TaskMaterialStore(tasks), 'recovery_enabled': False},
+                requester=requester, diagnostic_units=(), reasoning_path=data / 'reasoning.sqlite3',
+                memory_root=data / 'memory', permissions=PermissionControls(data / 'permissions.json', default='he'),
+                authorization_adapter=plugin_binding)
+        except BaseException:
+            plugin_resources.close()
+            raise
+        lifetime.attach_host(host, owned=True)
+        def close_plugins():
+            failures = plugin_resources.close()
+            if failures:
+                raise HostShutdownError('plugins', failures)
+        lifetime.own('plugins', plugin_resources, close_plugins)
+        app = create_angelos_app(root / 'data', host=host, lifetime=lifetime)
         app.title = 'Angelos2 / goozam 离线实验'
         @app.middleware('http')
         async def experiment_label(request, call_next):
@@ -117,46 +209,13 @@ def experiment(root, runtime, *, profile=None):
             if request.url.path in {'/angelos', '/angelos/'} and response.status_code == 200:
                 from starlette.responses import Response
                 raw = b''.join([chunk async for chunk in response.body_iterator]).decode('utf-8')
-                raw = raw.replace('<title>Angelos / 工作台</title>', '<title>Angelos2 / goozam 离线实验</title>')
-                raw = raw.replace('class="wordmark">ANGELOS</span>', 'class="wordmark">ANGELOS2</span>')
-                raw = raw.replace('<button id="settings-button">', '<a href="/angelos/goozma" style="color:#78b7ff;padding:6px;border:1px solid #666;text-decoration:none">Goozma 插件</a><button id="settings-button">')
-                raw = raw.replace('AGENT<br>WORKSPACE', 'GOOZAM<br>离线实验')
+                raw = _experiment_page(raw)
                 headers = {k: v for k, v in response.headers.items() if k != 'content-length'}
                 response = Response(raw, headers=headers, media_type='text/html')
             response.headers['X-Goozam-Experiment'] = 'offline'
             return response
-        learning = LearningStore(root / 'learning', TaskSources(host))
-        controls = Controls(root / 'learning')
-        plugin = GoozmaPlugin()
-        manager = PluginManager(PluginContext(host_id='angelos2', instance_id=requester,
-            state_root=root / 'learning', services={'goozam_learning': learning,
-                'goozam_controls': controls, 'agent_memory': host.memory}),
-            [PluginDefinition(PluginManifest('goozma', version='experimental-1', hosts=('angelos2',)),
-                              factory=lambda: plugin)])
-        manager.register_tools(registry)
-        if manager.diagnostics()['plugins'][0]['status'] != 'active':
-            raise RuntimeError('goozam_plugin_activation_failed')
-        # 接在原权限收缩之后，只为首次提交附加可选建议资料；inspect/run/resume
-        # 不重新检索，因此运行中开关不会改写任务输入，重试仍由原服务保证幂等。
-        from .delivery import experience_materials
-        original_authorize = service.authorize
-        def with_experience(scope, task, operation):
-            grant = original_authorize(scope, task, operation)
-            if grant is None or operation != 'submit':
-                return grant
-            sources, gaps = experience_materials(host, plugin, scope, task, grant)
-            return replace(grant, material_sources=(*grant.material_sources, *sources),
-                           material_gaps=(*grant.material_gaps, *gaps))
-        service.authorize = with_experience
         from .web import install
         install(app, controls)
         yield SimpleNamespace(app=app, host=host, learning=learning,
                               workbench=app.state.angelos, workspace=workspace,
                               plugin=plugin, controls=controls, plugins=manager)
-    finally:
-        if 'manager' in locals():
-            manager.close()
-        if 'app' in locals():
-            app.state.angelos.close()
-        coordinator.shutdown(wait=True)
-        tasks.close()

@@ -74,16 +74,16 @@ QQTurn
 - 混合结果保留 `retrieval_method`、`semantic_similarity` 和 `lexical_score`，调试中可以看出
   一条记忆为什么被选中；模型加载或向量计算失败时自动退回原关键词检索。
 
-首次准备私人版模型（不应在后端启动阶段自动下载）：
+在已激活的虚拟环境里准备本地模型（不应在后端启动阶段自动下载）：
 
 ```powershell
-& C:\Users\as233\Desktop\ai_life\_c1_cleanenv\Scripts\python.exe -m pip install -r requirements-ml.txt
-& C:\Users\as233\Desktop\ai_life\_c1_cleanenv\Scripts\python.exe scripts\warm_shinku_embedding_model.py `
+python -m pip install -r requirements-ml.txt
+python scripts\warm_shinku_embedding_model.py `
   --model BAAI/bge-small-zh-v1.5 `
   --cache-dir private\data\memory\models\bge-small-zh-v1.5
 ```
 
-模型缓存成功后，私人版配置保持 `SHINKU_MEMORY_EMBEDDING_LOCAL_FILES_ONLY=true`，重启后
+模型缓存成功后，配置保持 `SHINKU_MEMORY_EMBEDDING_LOCAL_FILES_ONLY=true`，重启后
 由后台索引器逐批处理已有记忆。若机器没有可用的 ML 依赖，状态会明确显示为
 `fallback_hashed`，这只是可复现的粗排，不应当当作语义模型命中。
 
@@ -91,7 +91,7 @@ QQTurn
 
 ```powershell
 python scripts/migrate_shinku_memory.py `
-  "C:\Users\as233\AppData\Local\Shinku\users_data\shinku_memory_v01\shinku_memory_v01.db" `
+  "$env:LOCALAPPDATA\Shinku\users_data\shinku_memory_v01\shinku_memory_v01.db" `
   "$env:LOCALAPPDATA\Shinku\data\memory\shinku_memory.sqlite3" `
   --dry-run
 ```

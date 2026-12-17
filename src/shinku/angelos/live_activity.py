@@ -10,6 +10,8 @@ import time
 
 from shinku.agent_runtime import AgentScope
 from shinku.agent_runtime.information import bounded_projection, safe_source
+from .host_lifecycle import request_thread
+from .workbench_presentation import current_turn, project_turn
 
 
 def read_tools(host, cid, turn):
@@ -61,6 +63,8 @@ def read_tools(host, cid, turn):
             information['status'] = 'truncated'
         return {'available': True, 'rows': projected, 'total': len(calls),
                 'omitted': max(0, len(calls)-64) + removed, 'attempt': attempt,
+                # 旧账本可缺少修订号；保留原工具展示，B快照另按未知版本拒绝拼接。
+                'task_id': task['task_id'], 'revision': task.get('revision'),
                 'information': information, 'is_fact_evidence': False}
     except Exception:
         return {'available': False, 'rows': [], 'reason': 'tool_activity_unavailable'}
@@ -68,19 +72,31 @@ def read_tools(host, cid, turn):
 
 def turn_snapshot(workbench, cid, turn_id=None):
     """只接受存储中的会话/轮次，不允许浏览器指定task ID、scope或数据库路径。"""
-    with workbench.lock:
-        conversation = workbench.store.read('conversation', cid)
-        turn = (next((t for t in conversation['turns'] if t['id'] == turn_id), None)
-                if turn_id is not None else next(iter(conversation['turns'][-1:]), None))
+    with workbench.lock, workbench.store.reading() as db:
+        workbench.store.conversation_meta(cid, db=db)
+        if turn_id is None:
+            recent = workbench.store.turn_window(cid, reverse=True, limit=1, db=db)['items']
+            turn = recent[0] if recent else None
+        else:
+            try:
+                turn = workbench.store.turn(cid, turn_id, db=db)
+            except ValueError as exc:
+                if str(exc) != 'record_not_found':
+                    raise
+                raise ValueError('turn_not_found') from exc
         turn = copy.deepcopy(turn)
-    if turn_id is not None and turn is None:
-        raise ValueError('turn_not_found')
     if not turn:
         return {'conversationId': cid, 'turnId': None, 'active': False, 'reasoning': [],
-                'tools': {'available': True, 'rows': [], 'total': 0}}
+                'tools': {'available': True, 'rows': [], 'total': 0}, 'presentation': None}
+    turn = current_turn(workbench, cid, turn)
     host = workbench.host
     reader = getattr(host, 'read_reasoning', None)
     tools = read_tools(host, cid, turn)
+    presentation = project_turn(turn)
+    if presentation and (not tools['available'] or any(tools.get(k) != presentation.get(k)
+            for k in ('task_id', 'attempt', 'revision'))):
+        # 不把两次读取间的新尝试/修订拼成一张卡；连接下次观察可重新取得一致快照。
+        presentation = project_turn({**turn, 'read_error': 'task_changed_during_read'})
     progress_reader = getattr(host, 'read_progress', None)
     progress = None
     if callable(progress_reader) and tools['available']:
@@ -93,13 +109,17 @@ def turn_snapshot(workbench, cid, turn_id=None):
     return {'conversationId': cid, 'turnId': turn['id'],
             'active': turn['stage'] in ('preparing', 'submitting', 'executing'),
             'reasoning': reader(cid, turn) if callable(reader) and tools['available'] else [],
-            'tools': tools, 'progress': progress}
+            'tools': tools, 'progress': progress, 'presentation': presentation}
 
 
 async def events(workbench, cid, request, initial, *, duration=45, interval=.35):
     """有限连接定期读取快照，只在变化时发送；无状态重连从最新快照继续。"""
     started = heartbeat = time.monotonic(); previous = None; value = initial
     while time.monotonic() - started < duration:
+        # 宿主只通知连接自然排空；不取消正在执行的to_thread快照，也不推进任务。
+        shutdown = getattr(request, 'scope', {}).get('angelos_shutdown')
+        if shutdown is not None and shutdown.is_set():
+            return
         if await request.is_disconnected():
             return
         raw = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
@@ -112,7 +132,7 @@ async def events(workbench, cid, request, initial, *, duration=45, interval=.35)
             yield ': keepalive\n\n'; heartbeat = time.monotonic()
         await asyncio.sleep(interval)
         try:
-            value = await asyncio.to_thread(turn_snapshot, workbench, cid)
+            value = await request_thread(request, turn_snapshot, workbench, cid)
         except Exception:
             yield 'event: unavailable\ndata: {"reason":"activity_unavailable"}\n\n'
             return

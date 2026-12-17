@@ -88,7 +88,7 @@ def execution_request_text(text: str) -> str:
         _INFORMATION_REQUEST, _INFORMATIONAL_SHAPE, _EXPLICIT_ACTION_REQUEST, _ACTION_REQUESTER,
     )
     source = positive_request_text(text)
-    if is_reply_composition(source):
+    if is_reply_composition(source) or is_document_or_note_share(source):
         return re.sub(r'[^\n]', ' ', source)
     # 引文里的标点/连接词不是外层要求边界；仍保留原偏移以匹配目标路径。
     scope = assertion_text(source)
@@ -129,10 +129,89 @@ def execution_request_text(text: str) -> str:
             if direct:
                 mask_end = start + leading + operand_start + direct.start()
         if (information or _self_reported_action(clause, verbs) or _reported_text_reference(clause)
+                or _is_non_imperative_clause(clause, verbs)
                 or (_INFORMATIONAL_SHAPE.search(clause)
                             and not _EXPLICIT_ACTION_REQUEST.search(clause))):
             chars[start:mask_end] = re.sub(r'[^\n]', ' ', source[start:mask_end])
     return ''.join(chars)
+
+
+def is_document_or_note_share(text: str) -> bool:
+    """识别用户分享的技术笔记、Markdown 文档或长篇问题排查。
+
+    设计原因与完成边界：
+    当用户发送的内容属于长篇技术笔记、包含 Markdown 标题结构（如 `# Title`）、包含
+    排错堆栈（如 `Traceback:`），或者超过 250 字符且不包含针对助手的显式动作指令时，
+    整篇内容属于技术讨论、背景上下文提供或读后感探讨，其中的技术动作词句属于现象或
+    代码陈述，不应被机械提取并绑定为本轮的强制执行契约。
+    若用户在长文结尾或开头明确下达了显式动宾指令（如“请根据上述内容帮我修改...”），
+    则不作为纯分享处理，交由逐句解析保留显式指令部分。
+    """
+    from .verification_rules import _EXPLICIT_ACTION_REQUEST
+
+    source = str(text or "").strip()
+    if not source:
+        return False
+    if _EXPLICIT_ACTION_REQUEST.search(source):
+        return False
+    has_markdown_heading = bool(re.search(r"(?:^|\n)#{1,6}\s+\S+", source))
+    has_technical_log = bool(re.search(r"(?:^|\n)(?:Traceback|Error|Exception|DEBUG|INFO|WARN):", source))
+    if has_markdown_heading or has_technical_log or len(source) >= 250:
+        return True
+    return False
+
+
+def _is_non_imperative_clause(clause: str, verbs: str) -> bool:
+    """识别客观因果、技术原理、定语修饰或第三方主语陈述，避免把非指令表达当成动作任务。
+
+    设计原因与关键边界：
+    1. 定语修饰：如“修改文件的效果很好”、“更新配置的机制/流程/问题”，动作动词作为定语修饰后续名词，而非动宾祈使；
+    2. 目的/手段/因果状语：如“来实现修改文件的效果”、“用来更新配置”、“导致无法保存”、“通过修改参数”，属于说明性从句；
+    3. 显式指令保护：若分句明确匹配针对助手的显式动宾指令（如“请修改”、“帮我保存”），不予遮蔽；
+    4. 第三方主语陈述：如“模型使用...修改”、“系统自动更新”、“脚本负责清理”，主语为客观系统/组件而非用户指示助手；
+    5. 假设与条件从句：如“如果修改端口”、“要是删除数据”，属于技术探讨或条件分支。
+    """
+    # 1. 动词充当定语/修饰语：如“修改文件的效果很好”、“更新配置的机制”
+    noun_modifier = re.search(
+        rf"(?:{verbs})[^，,。；;！？!?\r\n]{{0,15}}?"
+        r"(?:的效果|的功能|的逻辑|的机制|的算法|的流程|的代码|的问题|的bug|的现象|的原因|的方法|的步骤|的方案|的风险|的建议|的说明|的描述|的用途|的可能)",
+        clause,
+    )
+    if noun_modifier:
+        return True
+
+    # 2. 目的/手段/因果状语：如“导致模型在此之后只能使用 private_shell 来实现修改文件的效果”、“用来更新配置”
+    purpose_or_cause = re.search(
+        r"(?:用来|用于|为了|以便|借此|通过|从而|由于|因为|导致|使得|造成|引起|只能|只得|会|可能|负责|支持)"
+        r"[^，,。；;！？!?\r\n]{0,30}?"
+        rf"(?:{verbs})", clause,
+    )
+    if purpose_or_cause:
+        return True
+
+    # 3. 显式动作指令保护：如果已被明确请求词修饰（如“请修改”、“帮我保存”），直接视为指令
+    from .verification_rules import _EXPLICIT_ACTION_REQUEST
+    if _EXPLICIT_ACTION_REQUEST.search(clause):
+        return False
+
+    # 4. 第三方主语陈述：如“模型使用...修改”、“系统自动更新”
+    third_party_subject = re.search(
+        r"^(?:模型|系统|程序|脚本|容器|服务|进程|插件|接口|代码|模块|函数|框架|平台|内核|机器|软件|项目|配置)"
+        r"[^，,。；;！？!?\r\n]{0,20}?"
+        rf"(?:{verbs})", clause,
+    )
+    if third_party_subject:
+        return True
+
+    # 5. 条件/假设句：如“如果修改端口会怎样”
+    condition_clause = re.search(
+        r"^(?:如果|假如|要是|万一|若|当)[^，,。；;！？!?\r\n]{0,20}?"
+        rf"(?:{verbs})", clause,
+    )
+    if condition_clause:
+        return True
+
+    return False
 
 
 def _reported_text_reference(clause: str) -> bool:

@@ -36,6 +36,7 @@ class ReasoningView:
     def __init__(self, path=None):
         self.lock = threading.RLock()
         self.active_calls = {}
+        self.recovery_calls = {}
         if path:
             path = Path(path)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -68,8 +69,19 @@ class ReasoningView:
 
     def activity(self, binding):
         with self.lock:
+            recovery = self.recovery_calls.get(binding)
+            if recovery:
+                return {'started': recovery['started'], 'recovery': dict(recovery)}
             row = self.active_calls.get(binding)
             return {'started': row[1]} if row else None
+
+    def update_recovery(self, binding, event):
+        """进程内等待提示；退出恢复作用域即清除，不反序列化为活跃任务。"""
+        with self.lock:
+            if event is None:
+                self.recovery_calls.pop(binding, None)
+            else:
+                self.recovery_calls[binding] = {**event, 'started': time.time()}
 
     def append(self, binding, text, *, model):
         if not binding:
@@ -129,13 +141,20 @@ class ReasoningView:
 
 class AngelosRuntime:
     """转交原模型调用，串联原生消息接收器与工作台展示，不改变解析结果。"""
-    def __init__(self, runtime, view, *, usage_sink=None, compaction_path=None, compaction_supported=True, context_awareness=False):
+    def __init__(self, runtime, view, *, usage_sink=None, compaction_path=None, compaction_supported=True, context_awareness=False,
+                 working_context_policy=None):
         self.runtime, self.view = runtime, view
         self.usage_sink = usage_sink
         from shinku.llm.context_compaction import ContextCompactor
-        self.compactor = ContextCompactor(runtime, compaction_path, aware=context_awareness)
+        from shinku.llm.working_context import WorkingContextPolicy
+        # 只在Angelos明确启用感知的装配中提供工作预算，通用调用方维持原容量规则。
+        policy = (working_context_policy or WorkingContextPolicy()) if context_awareness else None
+        self.compactor = ContextCompactor(runtime, compaction_path, aware=context_awareness, working_policy=policy)
         # 额外摘要调用须由真实SDK逐请求计量；不对不透明自定义适配器冒称支持。
         self.compaction_supported = compaction_supported
+        from shinku.llm.call_recovery import ModelRecoveryPolicy
+        # 与逐请求SDK计量同一装配边界；不透明适配器不自动扩展请求次数。
+        self.model_call_recovery_policy = ModelRecoveryPolicy() if compaction_supported else None
         self.binding = ContextVar('angelos_reasoning_binding', default='')
 
     def __getattr__(self, name):
@@ -145,6 +164,49 @@ class AngelosRuntime:
         from shinku.llm.model_limits import model_limits
         bundle = getattr(self.runtime, 'chat', None)
         return model_limits(bundle)['window_tokens'] if bundle is not None and self.compaction_supported else 0
+
+    def report_model_recovery(self, event):
+        """沿用任务绑定的展示/诊断通道；不将恢复事件当作工具进展或模型事实。"""
+        binding = self.binding.get()
+        if not binding:
+            return
+        try:
+            self.view.update_recovery(binding, event)
+            if event is not None:
+                self.view.append_output(binding, {'source': 'host_model_recovery',
+                    'recovery': event, 'created': time.time(), 'is_fact_evidence': False})
+        except (sqlite3.Error, OSError):
+            pass
+
+    def execution_context_policy(self):
+        """描述当前装配的整理策略；只读实际对象，不假设默认值已生效。"""
+        policy = self.compactor.working_policy
+        budget = None
+        if policy:
+            budget = {'unit': 'tokens', 'target': policy.target_tokens, 'trigger': policy.trigger_tokens,
+                      'maximum': policy.max_input_tokens, 'summary': policy.summary_tokens, 'mode': policy.mode,
+                      'source': 'unknown_window_fallback'}
+            bundle = getattr(self.runtime, 'chat', None)
+            if bundle is not None and self.compaction_supported:
+                from shinku.llm.context_awareness import capacity
+                sizing = capacity({}, bundle, self.compactor.status(self.binding.get()), working_policy=policy)
+                budget.update(target=sizing['working_target_tokens'], trigger=sizing['working_trigger_tokens'],
+                              maximum=sizing['working_input_limit'], source=sizing['working_budget_source'])
+        return {'automatic_compaction': self.compaction_supported,
+                'context_awareness': self.context_awareness_enabled,
+                'working_budget_applied': bool(self.compaction_supported and policy and policy.mode == 'enforce'),
+                'configured_working_budget': budget}
+
+    def receipt_capacity(self, kwargs):
+        """用当前工作策略和同一任务的计量系数估算完整输入；最终 SDK 独立复核。"""
+        from shinku.llm.context_awareness import capacity, projected_payload
+        bundle = getattr(self.runtime, 'chat', None)
+        binding = self.binding.get()
+        if not binding or bundle is None or not self.compaction_supported:
+            return {}
+        request = {**kwargs, 'system_prompt': self._system_prompt(kwargs)}
+        return capacity(projected_payload(request), bundle, self.compactor.status(binding),
+                        working_policy=self.compactor.working_policy)
 
     def context_budget_advisory(self, kwargs):
         """由同一规划循环索取尾部预算提示；无SDK调用、不改系统或根请求。"""
@@ -163,6 +225,12 @@ class AngelosRuntime:
         if binding and not binding.startswith('prepare:') and self.compaction_supported:
             self.compactor.register_work_context(binding, text)
 
+    def retain_tool_context(self, invocation_ids):
+        """当前执行绑定的阅读焦点；仅帮助保留正文，不替代来源重新核验。"""
+        binding = self.binding.get()
+        if binding and not binding.startswith('prepare:') and self.context_awareness_enabled:
+            self.compactor.retain_tools(binding, invocation_ids)
+
     @property
     def context_awareness_enabled(self):
         return self.compactor.aware and self.compaction_supported
@@ -172,7 +240,7 @@ class AngelosRuntime:
         if not self.context_awareness_enabled or binding != self.binding.get():
             from shinku.llm.native_messages import NativeProtocolError
             raise NativeProtocolError('context_compaction_binding_changed')
-        if not self.context_window_tokens():
+        if not self.context_window_tokens() and self.compactor.working_policy is None:
             from shinku.llm.native_messages import NativeProtocolError
             raise NativeProtocolError('context_compaction_window_unknown')
         return self.compactor.request(binding, reason)
@@ -186,14 +254,18 @@ class AngelosRuntime:
                     'preparation' if binding.startswith('prepare:') else 'execution'):
                 yield
         finally:
+            self.compactor.retain_tools(binding, ())
             self.binding.reset(token)
+
+    def _system_prompt(self, kwargs):
+        text = kwargs.get('system_prompt', '') + '\n' + IDENTITY
+        model = str(getattr(getattr(self.runtime, 'chat', None), 'model', ''))
+        return text + '\n宿主当前执行模型：' + model if model else text
 
     def call_chat_json(self, **kwargs):
         kwargs = dict(kwargs)
-        kwargs['system_prompt'] = kwargs.get('system_prompt', '') + '\n' + IDENTITY
+        kwargs['system_prompt'] = self._system_prompt(kwargs)
         model = str(getattr(getattr(self.runtime, 'chat', None), 'model', ''))
-        if model:
-            kwargs['system_prompt'] += '\n宿主当前执行模型：' + model
         sink = kwargs.get('provider_message_sink')
         binding = self.binding.get()
         received = False
@@ -230,7 +302,10 @@ class AngelosRuntime:
             kwargs['provider_message_sink'] = observe
         from shinku.llm.request_ledger import bind_provider_calls
         # 准备/执行由既有绑定传入；可选账本接收器属于宿主，模型不能配置。
-        from shinku.llm.context_compaction import compaction_scope
+        from shinku.llm.context_compaction import compaction_scope, split_dialogue
+        history, dialogue = split_dialogue(kwargs.get('history_turns'))
+        if dialogue:
+            kwargs['history_turns'] = history
         from shinku.llm.cache_prefix import audit_scope
         from shinku.llm.json_stream import json_stream_scope
         stream_sink = incremental if binding and getattr(self.runtime, 'incremental_json_supported', False) is True else None
@@ -245,13 +320,14 @@ class AngelosRuntime:
         result = None
         raised = None
         try:
-            with self.view.track_call(binding), bind_provider_calls(binding, usage), audit_scope(self.compactor.prefix_audit, binding), compaction_scope(self.compactor if self.compaction_supported else None, binding), json_stream_scope(stream_sink):
+            with self.view.track_call(binding), bind_provider_calls(binding, usage), audit_scope(self.compactor.prefix_audit, binding), compaction_scope(self.compactor if self.compaction_supported else None, binding, dialogue=dialogue), json_stream_scope(stream_sink):
                 result = self.runtime.call_chat_json(**kwargs)
         except Exception as exc:
             raised = exc
             raise
         finally:
-            if binding:
+            from shinku.llm.model_wait import ModelWait
+            if binding and not isinstance(raised, ModelWait):
                 from shinku.llm.response_protocol import response_diagnostics
                 diagnostics = response_diagnostics()
                 from shinku.llm.native_messages import NativeProtocolError

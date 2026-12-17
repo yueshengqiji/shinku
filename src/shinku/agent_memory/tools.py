@@ -9,8 +9,19 @@ import json
 from types import SimpleNamespace
 
 from shinku.agent_runtime.contracts import AgentBoundaryError, canonical_hash
+from shinku.angelos.host_capabilities import PreparedCapability, register_tools
 from shinku.tools.observation_receipts import ObservationReceipts
 from shinku.tools.workspace import tool_result
+
+
+# 边界码对应处置提示：只进人读的消息与 followup_context，不改 error 字段，
+# 也不改任何判定条件。模型下次照提示调用，不自查重试。
+MEMORY_HINTS = {
+    'agent_memory_contract_required': '需先在本循环声明 effect=memory_manage、targets=[] 的契约后再调用。',
+    'agent_memory_explicit_request_required': '本轮用户原话需以“记住/记下/please remember”等明确祈使句开头；条件句、转述、否定与英文非祈使句都不触发写入。',
+    'agent_memory_current_user_quote_required': 'message_id 须为本轮最后一条用户消息的 ID，不能传补充答复 ID 或历史轮 ID。',
+    'agent_memory_user_quote_required': 'text 须是该条用户原话中的连续片段；原话含不可安全文本时写入被拒，不要去改存。',
+}
 
 
 class AgentMemoryTool:
@@ -79,7 +90,8 @@ class AgentMemoryTool:
         except Exception:
             code = 'agent_memory_unavailable'
         # 管理 IO 后可能撤权，不能承诺没有改动；不自动重试，按id回读确认。
-        return tool_result(self.tool_type, {'code': code, 'changes_may_have_occurred': self.write}, error=code)
+        return tool_result(self.tool_type, {'code': code, 'changes_may_have_occurred': self.write,
+            'hint': MEMORY_HINTS.get(code, '')}, error=code)
 
     def agent_verify_result(self, *, receipt, context):
         try:
@@ -110,21 +122,24 @@ class AgentMemoryTool:
             return {'result_valid': False}
 
 
-def install_memory_tools(service, memory):
-    """显式宿主安装；原策略先判断，写工具不能因新注册绕过只读模式。"""
+def prepare_memory_tools(service, memory):
+    """构造/注册内置能力并返回授权变换，不修改 service.authorize。"""
     tools = [AgentMemoryTool(memory), AgentMemoryTool(memory, write=True)]
     registry = service.executor.tool_host.registry
     if any(registry.get(t.tool_type) is not None for t in tools):
         raise AgentBoundaryError('agent_memory_tool_conflict')
-    for tool in tools:
-        registry.register(tool)
-    original = service.authorize
-    def authorize(scope, task, operation):
-        grant = original(scope, task, operation)
+    register_tools(registry, tools)
+    def extend_grant(grant, scope, task, operation):
         if grant is None or scope.requester != memory.requester or not scope.session.startswith('angelos:'):
             return grant
         names = {t.tool_type for t in tools if grant.policy.accepts(t.tool_type)
                  and (not t.write or grant.permission_mode in {'full','ultra'})}
         return replace(grant, allowed_tools=grant.allowed_tools | names,
             policy=replace(grant.policy, risk_by_tool={t.tool_type: 'low' for t in tools} | grant.policy.risk_by_tool))
-    service.authorize = authorize
+    return PreparedCapability(tools, extend_grant)
+
+
+def install_memory_tools(service, memory):
+    """旧安装入口：复用准备结果，保持原返回值、冲突规则和独立接线行为。"""
+    prepared = prepare_memory_tools(service, memory)
+    service.authorize = prepared.authorizer(service.authorize)

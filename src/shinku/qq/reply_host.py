@@ -109,18 +109,20 @@ class ReplyHost:
             or len(str(text or "").strip()) > self.long_trigger_chars
         )
 
-    def shape_text(self, text: str, *, user_message: str = "") -> list[str]:
+    def shape_text(self, text: str, *, user_message: str = "", preserve_facts: bool = False) -> list[str]:
         value = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
         if not value:
             return []
-        value = clean_voice_text(value).strip()
+        # 已核验的检索/执行结果仍需断句，但不能再次改写口吻或删除事实中的标点。
+        if not preserve_facts:
+            value = clean_voice_text(value).strip()
         if not value:
             return []
         if not self.enabled():
             return [value]
 
         pieces = [item for item in self._split_text(value) if item]
-        if not self.strip_final_periods:
+        if preserve_facts or not self.strip_final_periods:
             return pieces
         cleaned: list[str] = []
         for item in pieces:
@@ -129,10 +131,10 @@ class ReplyHost:
                 cleaned.append(value)
         return cleaned
 
-    def shape(self, text: str, *, user_message: str = "") -> ReplyShape:
+    def shape(self, text: str, *, user_message: str = "", preserve_facts: bool = False) -> ReplyShape:
         value = str(text or "").strip()
         expanded = self.should_expand(value, user_message=user_message) if value else False
-        messages = tuple(self.shape_text(value, user_message=user_message))
+        messages = tuple(self.shape_text(value, user_message=user_message, preserve_facts=preserve_facts))
         return ReplyShape(messages=messages, expanded=expanded, reason="" if not messages else (
             "long_or_technical" if expanded else "sentence_punctuation"
         ))

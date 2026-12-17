@@ -107,7 +107,7 @@ def test_sdk_summary_keeps_exact_prefix_tools_thinking_and_only_disables_executi
         assert fresh.prefix_audit.observe_request('task', repeat)['category'] == 'ordinary'
 
 
-@pytest.mark.parametrize('failure', ['tool', 'malformed', 'cancel', 'budget'])
+@pytest.mark.parametrize('failure', ['tool', 'empty', 'cancel', 'budget'])
 def test_replay_failure_never_runs_tools_or_continuation_and_preserves_original(monkeypatch, tmp_path, failure):
     monkeypatch.setenv('SHINKU_LLM_CONTEXT_WINDOW_TOKENS', '100000')
     allowed = [True]
@@ -116,8 +116,8 @@ def test_replay_failure_never_runs_tools_or_continuation_and_preserves_original(
             if failure == 'tool':
                 return {'content': '', 'tool_calls': [{'id': 'forbidden', 'type': 'function',
                     'function': {'name': 'read_file', 'arguments': '{}'}}]}
-            if failure == 'malformed':
-                return {'content': '{bad json'}
+            if failure == 'empty':
+                return {'content': ''}
             if failure == 'cancel':
                 allowed[0] = False
             return {'content': '{"summary":"保留用户目标"}'}
@@ -135,7 +135,7 @@ def test_replay_failure_never_runs_tools_or_continuation_and_preserves_original(
         assert calls[1]['tool_choice'] == 'none'
         saved = json.loads(host.compactor.db.execute('SELECT payload FROM context_compactions').fetchone()[0])
         assert sdk_body(saved['original_payload']) == calls[0] and saved['raw_summary'] is not None
-        assert saved['status'] == ('failed' if failure in ('tool', 'malformed') else 'completed')
+        assert saved['status'] == ('failed' if failure in ('tool', 'empty') else 'completed')
 
 
 def test_oversized_and_unsupported_replay_use_original_fragment_fallback(monkeypatch):
@@ -283,3 +283,29 @@ def test_strict_stage_system_contract_does_not_enter_replay(monkeypatch, phase):
         assert not is_summary(calls[1])
         saved = json.loads(host.compactor.db.execute('SELECT payload FROM context_compactions').fetchone()[0])
         assert saved['summary_strategy'] == 'serialized_fragments'
+
+
+def test_summary_with_unexpected_tool_call_extracts_valid_content_robustly(monkeypatch, tmp_path):
+    """兼容GLM等网关：在tool_choice=none时模型仍附带下发tool_calls，但正文有效时不作parse_invalid丢弃。"""
+    monkeypatch.setenv('SHINKU_LLM_CONTEXT_WINDOW_TOKENS', '100000')
+    summary_text = '保留用户目标并继续推进后续步骤'
+    def answer(p):
+        if is_summary(p):
+            # 模拟网关返回有效摘要正文，但附带了未请求的原生工具调用
+            return {'content': summary_text, 'tool_calls': [{'id': 'call_ignored', 'type': 'function',
+                'function': {'name': 'workspace_file_stat', 'arguments': '{"path": "foo"}'}}]}
+        return {'content': '{"reply":"继续"}'}
+    with wire(answer) as (base, calls):
+        host = AngelosRuntime(base, ReasoningView(), context_awareness=True,
+                              compaction_path=tmp_path/'context.sqlite3')
+        budget = TaskBudget(max_requests=3, max_tokens=1000000)
+        with host.bind_task('task'), bind_task_budget(budget):
+            host.call_chat_json(**kwargs())
+            host.request_context_compaction('task', '阶段完成')
+            # 压缩应当成功完成，不抛出 context_summary_failed
+            result = host.call_chat_json(**kwargs())
+            assert result == {'reply': '继续'}
+        assert len(calls) == 3
+        saved = json.loads(host.compactor.db.execute('SELECT payload FROM context_compactions').fetchone()[0])
+        assert saved['status'] == 'completed'
+        assert saved['summary'] == summary_text

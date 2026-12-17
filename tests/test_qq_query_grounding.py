@@ -38,7 +38,7 @@ def test_discussion_negation_history_and_rewriting_are_not_query_obligations(que
 
 
 @pytest.mark.parametrize("reply", ["去翻了一下，这是个旧特效。", "我刚才搜到了，它不存在。",
-    "我已经查过了。", "根据搜索结果，官方没有发布。"])
+    "我已经查过了。", "根据搜索结果，官方没有发布。", "这个网页能打开。"])
 def test_unexecuted_current_query_claim_is_blocked_even_in_failed_or_wait_reply(reply):
     assert claims_current_query(reply)
     for decision in (AgentDecision.final(reply), AgentDecision.final(reply, outcome="failed"), AgentDecision.wait(reply)):
@@ -46,7 +46,7 @@ def test_unexecuted_current_query_claim_is_blocked_even_in_failed_or_wait_reply(
 
 
 @pytest.mark.parametrize("reply", ["我还没有查询，无法确认。", "如果查到了，我再告诉你。",
-    "他说自己查过了。", "例如“我查过了”这句话不能证明执行。", "昨天我查过这个名称。"])
+    "他说自己查过了。", "例如“我查过了”这句话不能证明执行。", "昨天我查过这个名称。", "这个网页能打开吗？", "这个网页能打开？", "我可以尝试读取公开网页。"])
 def test_no_current_execution_claim_in_denial_condition_quote_or_attributed_history(reply):
     assert not claims_current_query(reply)
 
@@ -141,7 +141,7 @@ def test_visual_none_draft_does_not_consume_search_and_restores_read_interfaces(
     host.bridge.foreground_query_policy = ForegroundQueryPolicy(enabled=False)
     host.chat.review_complete = True
     current = turn("搜索并比较两家店的价格，附上来源。")
-    candidate = {"source_id": "visual:fixture", "conversation_type": current.conversation_type,
+    candidate = {"source_id": "visual:fixture", "relation": "quoted", "conversation_type": current.conversation_type,
         "conversation_id": current.conversation_id, "request_message_id": current.primary_message_id}
     current = replace(current, visual_candidates=(candidate,), visual_resolver=lambda ids, changed: VisualResolution())
     host.chat.replies = [
@@ -162,7 +162,7 @@ def test_visual_none_preserves_delegation_capabilities_for_formal_decision(tmp_p
         {"kind": "final", "text": "我们聊聊。"},
     ])
     current = turn("聊聊")
-    current = replace(current, visual_candidates=({"source_id": "visual:fixture", "conversation_type": current.conversation_type,
+    current = replace(current, visual_candidates=({"source_id": "visual:fixture", "relation": "quoted", "conversation_type": current.conversation_type,
         "conversation_id": current.conversation_id, "request_message_id": current.primary_message_id},),
         visual_resolver=lambda ids, changed: VisualResolution())
     try:
@@ -176,3 +176,13 @@ def test_visual_none_preserves_delegation_capabilities_for_formal_decision(tmp_p
     finally:
         coordinator.shutdown(wait=True)
         store.close()
+
+
+@pytest.mark.parametrize("request_text", ["搜索明天的天气", "请搜索权限设置教程", "你联网查烟台的天气", "明天的天气你联网查",
+                                     "你联网查询权限开了吗？能的话帮我查一下烟台的天气。",
+                                     "如果可以的话帮我查一下烟台的天气。"])
+def test_even_host_capability_facts_cannot_satisfy_an_external_lookup(request_text):
+    context = scope(request_text)
+    text = "这轮聊天我可以搜索公开资料，每轮合计最多调用 2 次。"
+    context["qq_public_query_capability_reply"] = text
+    assert unverified_query_reason(context, AgentDecision.final(text)) == "chat_query_not_executed"

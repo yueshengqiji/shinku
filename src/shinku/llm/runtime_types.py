@@ -57,6 +57,11 @@ def is_retryable_llm_error(exc: Exception) -> bool:
     return any(token in text for token in _RETRYABLE_TOKENS)
 
 
+def client_protocol(client):
+    """规范属性优先；旧适配器只在未提供规范属性时兼容，不新增别名。"""
+    return str(getattr(client, 'protocol', getattr(client, '_shinku_protocol', '')) or '').strip().lower()
+
+
 @dataclass
 class ModelBundle:
     client: Any

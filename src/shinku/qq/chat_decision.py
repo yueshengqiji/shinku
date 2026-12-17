@@ -13,12 +13,19 @@ from shinku.agent.reply_body import AUTONOMOUS_SILENCE_MARKER
 from shinku.hosts.tool_host import ToolHost
 from shinku.tools.invocation import NATIVE_TOOL_CALL_FIELD
 
+from . import terminal_image_read
 from .commands import QQCommandState
+from .chat_intent import CHAT_INTENT_GUIDANCE
 from .host_routing import resolve_host_route
 from .action_promises import has_unstarted_action_promise, unstarted_action_reply
-from .query_grounding import QUERY_GUIDANCE, QUERY_REPAIR, QUERY_NOT_EXECUTED_REPLY, unverified_query_reason
+from .query_grounding import (
+    QUERY_GUIDANCE, QUERY_NOT_EXECUTED_REPLY, query_repair_prompt, retain_history_request, unverified_query_reason,
+)
 from .query_models import QQModelCallDependencies
-from .visual_selection import ambiguity_decision, failure_decision, request_selection, resolve_selection, selection_prompt
+from .visual_selection import (
+    TEXT_FALLBACK_GUIDANCE, ambiguity_decision, failure_decision, request_selection,
+    resolve_selection, resume_text_after_visual_failure, selection_prompt,
+)
 
 
 @dataclass(frozen=True)
@@ -41,6 +48,7 @@ class QQChatDecisionDependencies:
     tool_decision_mode: str = "legacy"
     read_capabilities: Mapping[str, Any] | None = None
     read_policy: Callable[[], Any] | None = None
+    public_query_limit: int | None = None
 
 
 @dataclass(frozen=True)
@@ -206,8 +214,7 @@ def _chat_system_blocks(
     deps: QQChatDecisionDependencies,
 ) -> list[str]:
     tool_guidance = (
-        "当前有可用工具。只有确实需要工具才能完成对方请求时才调用；普通聊天、招呼、"
-        "计算、翻译、润色和基于用户已提供内容的解释，直接自然回复；外部知识事实按下方查证规则处理。"
+        "当前有可用工具。按完整请求选择确有必要的能力，外部知识事实按下方查证规则处理。"
         "需要实际查询或操作时，必须返回真实工具调用或任务分流；纯文字承诺不会执行。"
         "工具调用仍须经过现有权限和授权检查。\n"
         "【意图分流与状态探测守则】当用户只是询问系统或工具是否正常、是否可用（例如“XX是坏的吗”、“看看XX状态”），"
@@ -219,6 +226,7 @@ def _chat_system_blocks(
     )
     system_blocks = [
         *prompt_parts.system_extra_blocks,
+        CHAT_INTENT_GUIDANCE,
         deps.permission_guidance(tools.permission_mode),
         "【回复输出格式】\n"
         '普通回复使用 JSON 对象 {"kind":"final","text":"要发送的完整正文"}。'
@@ -242,7 +250,7 @@ def _chat_system_blocks(
                 "【知识问答优先查证】\n"
                 "用户询问外部知识、概念原理、技术资料或现实事实时，默认先联网核对可靠公开来源，"
                 "不要仅因自己似乎知道答案就跳过查证；最新版本、日期、价格、新闻等时效信息尤其需要核实。"
-                "已有可信来源URL可直接读取，否则先搜索再读取相关正文；不能把搜索摘要当正文证据。"
+                "可以自行试读相关公开网址，也可以先搜索再读正文；不能把搜索摘要当正文证据。"
                 "用户明确要求不联网时尊重要求，并对无法核实的最新事实说明限制；"
                 "招呼、情感交流、创作、翻译润色、纯计算和仅基于用户提供材料的推理不必搜索，"
                 "个人经历与聊天历史应读授权历史，不能发送给搜索站。"
@@ -252,7 +260,7 @@ def _chat_system_blocks(
             "【轻量公开查询分流】\n"
             '按完整请求而非工具名称判断：天气、温度、一个简短事实或公开网页的简单查证，'
             '若只需少量检索和正文读取，使用 request_kind=public_query，不要创建任务契约。'
-            "这类查询允许最多3次只读工具调用（例如搜索→读取来源→回答），不是只允许一次工具。"
+            "自行决定何时搜索、打开公开网页、换来源或结束。"
             "即使第一步先查当前日期，完整目标仍是公开查询，不是单次系统感知。"
             "private_web_search 可用于发现来源，private_browser_open 在此路径仅使用无登录态临时页面。"
             '深入研究、多来源比较、长文分析、批处理、登录内容、写入/发送/下载目标使用 request_kind=task；'
@@ -329,58 +337,93 @@ def _request_chat_decision(
     # A healthy gateway may return prose even with native tools offered.
     # Remove only the synthetic transport-failure outcome on recovery;
     # the direct-reply evidence gate below still rejects action claims.
-    def request():
-        return deps.model.call_json(trace_id=trace_id, source_context=context,
-            relevance_guard=getattr(prompt.turn, "suppression_reason", None),
-            system_prompt=deps.model.system_prompt_for(prompt.turn),
-            user_prompt=prompt.user_prompt,
-            fallback={"kind": "final", "text": deps.model.effects.direct_chat_fallback, "task_outcome": "failed",
-                      "_agent_plain_text_verify": True, "_agent_transport_fallback": True},
-            temperature=deps.model.temperature,
-            prompt_cache_key=deps.model.prompt_cache_key,
-            user_images=deps.model.user_images(context) or None,
-            native_tools=None if context.get("qq_visual_selection_pending") else tools.offered_tool_specs or None,
-            native_tool_choice="" if context.get("qq_visual_selection_pending") else "auto" if tools.offered_tool_specs else "",
-            system_extra_blocks=prompt.system_blocks or None,
-            history_turns=prompt.dialogue[-deps.model.history_turns :],
-        )
-    response = request_selection(request) if context.get("qq_visual_selection_pending") else request()
+    options = dict(trace_id=trace_id, source_context=context,
+        call_phase="visual_selection" if context.get("qq_visual_selection_pending") else "",
+        relevance_guard=getattr(prompt.turn, "suppression_reason", None),
+        system_prompt=deps.model.system_prompt_for(prompt.turn),
+        user_prompt=prompt.user_prompt,
+        fallback={"kind": "final", "text": deps.model.effects.direct_chat_fallback, "task_outcome": "failed",
+                  "_agent_plain_text_verify": True, "_agent_transport_fallback": True},
+        temperature=deps.model.temperature,
+        prompt_cache_key=deps.model.prompt_cache_key,
+        user_images=deps.model.user_images(context) or None,
+        native_tools=None if context.get("qq_visual_selection_pending") else tools.offered_tool_specs or None,
+        native_tool_choice="" if context.get("qq_visual_selection_pending") else "auto" if tools.offered_tool_specs else "",
+        system_extra_blocks=prompt.system_blocks or None,
+        history_turns=prompt.dialogue[-deps.model.history_turns :],
+    )
+    selecting = context.get("qq_visual_selection_pending")
+    image_offer = options if selecting or reprompt is None else terminal_image_read.offer(options, context, deps)
+    observation = None
+    if image_offer is not options:
+        from shinku.llm.response_protocol import observe_response, response_failure_kind
+        with observe_response(single_tool_call=True) as observation:
+            response = deps.model.call_json(**image_offer)
+    elif selecting:
+        response = request_selection(lambda: deps.model.call_json(**options), structured=True)
+    else:
+        response = deps.model.call_json(**options)
     guard = getattr(prompt.turn, "suppression_reason", None)
     stale_reason = guard("reply") if callable(guard) else ""
     if stale_reason:
         return _stale_chat_decision(context, trace_id, stale_reason, deps)
+    if (observation is not None and not response_failure_kind(observation)
+            and not context.get("qq_dialogue_sources_changed")):
+        read = terminal_image_read.consume(response, observation, context, deps, trace_id)
+        if read is True:
+            return _request_chat_decision(context, trace_id, tools, reprompt(), deps)
+        if read is not None:
+            return read, set()
     if context.pop("qq_visual_selection_pending", False):
         def retry_visual(block):
             deps.model.effects.trace(trace_id, "visual_selection_repair", status="requested",
                                      reason=context["qq_visual_selection_first_error"])
             return request_selection(lambda: deps.model.call_json(trace_id=trace_id,
+                    source_context=context, call_phase="visual_selection",
                     relevance_guard=getattr(prompt.turn, "suppression_reason", None),
                     system_prompt=deps.model.system_prompt_for(prompt.turn), user_prompt=prompt.user_prompt,
                     fallback={"_agent_transport_fallback": True}, temperature=deps.model.temperature,
                     prompt_cache_key=deps.model.prompt_cache_key, user_images=deps.model.user_images(context) or None,
                     native_tools=None, native_tool_choice="", system_extra_blocks=[*prompt.system_blocks, block],
-                    history_turns=prompt.dialogue[-deps.model.history_turns:]))
+                    history_turns=prompt.dialogue[-deps.model.history_turns:]), structured=True)
         selected = resolve_selection(context, response, retry=retry_visual)
         action, error, response = selected.action, selected.error, selected.response
         stale_reason = guard("reply") if callable(guard) else ""
         if stale_reason:
             return _stale_chat_decision(context, trace_id, stale_reason, deps)
         resolution = context.get("qq_visual_resolution", {})
+        from shinku.agent.budget import current_task_budget
+        from .autonomous_evaluation import AutonomousModelBudget
+        reuse_none = action == "none" and isinstance(current_task_budget(), AutonomousModelBudget)
+        resume_text = action == "rejected" and reprompt is not None and resume_text_after_visual_failure(context, error)
         deps.model.effects.trace(trace_id, "visual_selection", status=action, reason=error,
             candidates=len(prompt.turn.visual_candidates), selected=len(resolution.get("source_ids", ())),
             reads=resolution.get("reads", 0), repaired=selected.repaired,
-            extra_model_calls=int(selected.repaired) + int(action in {"select", "none"}))
+            cached_image_count=resolution.get("cached_images", 0),
+            extra_model_calls=int(selected.repaired) + int(resume_text or action == "select"
+                                                        or action == "none" and not reuse_none))
         if action == "rejected":
-            context["qq_chat_model_decision_valid"] = False
-            context["qq_visual_gap"] = error
-            return failure_decision(error), set()
+            if not resume_text:
+                return failure_decision(error), set()
+            deps.model.effects.trace(trace_id, "visual_selection_fallback", status="text_only", reason=error)
+            text_prompt = reprompt()
+            text_prompt.system_blocks.append(TEXT_FALLBACK_GUIDANCE)
+            return _request_chat_decision(context, trace_id, tools, text_prompt, deps)
         if action == "clarify":
             context["qq_chat_model_decision_valid"] = True
             return ambiguity_decision(response), set()
-        if action in {"select", "none"}:
+        if action in {"select", "none"} and not reuse_none:
             # 图片选择不能替代任务决策；none 同样恢复工具接口后再生成，临时正文不送达。
             return _request_chat_decision(context, trace_id, tools, reprompt(), deps)
+        if reuse_none:
+            response = {key: value for key, value in response.items() if key != "visual_context"}
+            # 选择阶段未提供工具；复用只限纯答复，不能把夹带契约或调用变成执行。
+            allowed_reply_fields = {"kind", "text", "speech", "reply", "emotion", "speech_segments", "status", "reason", "task_outcome", "reply_routing"}
+            candidate = LLMPlanner._parse(response)
+            if set(response) - allowed_reply_fields or candidate is None or candidate.kind not in {"final", "wait"}:
+                return failure_decision("visual_selection_invalid"), set()
     decision = LLMPlanner._parse(response)
+    retain_history_request(context, response, decision)
     native_payload = response.get(NATIVE_TOOL_CALL_FIELD) if isinstance(response, Mapping) else None
     needs_schema_retry = bool(tools.compact_tool_routing and isinstance(native_payload, Mapping)
                               and native_payload.get("_malformed") is True)
@@ -423,7 +466,7 @@ def _request_chat_decision(
     query_gap = unverified_query_reason(context, decision) if decision is not None else ""
     if query_gap:
         deps.model.effects.trace(trace_id, "chat_query_grounding", status="rejected", reason=query_gap)
-        if tools.available_tool_names:
+        if query_repair_prompt(query_gap, tools.available_tool_names):
             needs_schema_retry, repairing_tool_candidate = True, True
             repair_reason = query_gap
         else:
@@ -458,8 +501,8 @@ def _request_chat_decision(
             + ", ".join(sorted(tools.available_tool_names))
             + "。若目录已有针对当前问题的专用只读工具，优先使用它，不绕到通用Shell。"
         )
-        if repair_reason.startswith("chat_query_"):
-            repair_blocks.append(QUERY_REPAIR)
+        if query_gap:
+            repair_blocks.append(query_repair_prompt(query_gap, tools.available_tool_names))
         if repair_reason == "unstarted_action_promise":
             repair_blocks.append(
                 "【未发起的行动承诺】刚才只返回了聊天正文，没有执行任何操作或创建后台任务。"
@@ -529,6 +572,7 @@ def _request_chat_decision(
         if stale_reason:
             return _stale_chat_decision(context, trace_id, stale_reason, deps)
         decision = LLMPlanner._parse(response)
+        retain_history_request(context, response, decision)
         if native_protocol_repair and decision is not None:
             from .tool_selection import resolve_native_repair_intent
             decision = resolve_native_repair_intent(decision, tools.available_tool_names)
@@ -569,6 +613,22 @@ def _request_chat_decision(
         )
     )
     context["qq_chat_model_decision_valid"] = has_model_decision
+    # 仅保留有效直复决策中的模型 emotion，拦截或回退路径显式清空，防止旧情绪串味。
+    raw_emotion = (
+        response.get("emotion")
+        if (
+            has_model_decision
+            and decision is not None
+            and decision.kind == "final"
+            and decision.outcome not in {"failed", "blocked"}
+            and isinstance(response, Mapping)
+        )
+        else None
+    )
+    if isinstance(raw_emotion, str) and raw_emotion.strip():
+        context["qq_model_emotion"] = raw_emotion.strip()
+    else:
+        context.pop("qq_model_emotion", None)
     deps.model.effects.trace(trace_id, "chat_model_result", status="valid" if has_model_decision else "unavailable")
     if decision is not None and decision.kind == "tool":
         calls = decision.invocations or ((decision.invocation,) if decision.invocation else ())

@@ -62,6 +62,7 @@ def delivered_group_activity(
     scope: str='',
     self_id: str='',
     limit: int=8,
+    record_ids: tuple[str, ...] | None = None,
     deps: MemoryStoreDeliveryDependencies,
 ) -> list[MemoryRecord]:
     """Candidates are ONLY the bot's receipt-backed group replies.
@@ -72,8 +73,14 @@ def delivered_group_activity(
     wanted = max(1, min(12, int(limit)))
     scope_clause = " AND scope=?" if scope else ""
     bot_clause = " AND json_extract(metadata_json,'$.self_id')=?" if self_id else ""
+    # 来源复核只看原回执中的事件，不因新消息挤占排名而误拒旧回执。
+    if record_ids is not None and (not record_ids or len(record_ids) > 12
+            or any(not isinstance(rid, str) or not rid.startswith("event:") for rid in record_ids)):
+        return []
+    id_clause = (" AND event_id IN (" + ",".join("?" for _ in record_ids) + ")"
+                 if record_ids is not None else "")
     params = [int(start_at), int(end_at), int(now), *([scope] if scope else []),
-              *([self_id] if self_id else []), min(96, wanted * 8)]
+              *([self_id] if self_id else []), *(rid[6:] for rid in record_ids or ()), min(96, wanted * 8)]
     with deps.lock(), deps.connect() as conn:
         rows = conn.execute("""SELECT * FROM memory_events
                 WHERE scope LIKE 'group:%' AND status='active' AND layer='episodic'
@@ -86,6 +93,6 @@ def delivered_group_activity(
                   AND json_extract(metadata_json,'$.self_id') IS NOT NULL
                   AND json_extract(metadata_json,'$.self_id') != ''
                   AND json_extract(metadata_json,'$.sender_id')=json_extract(metadata_json,'$.self_id')
-                """ + scope_clause + bot_clause + " ORDER BY json_extract(metadata_json,'$.delivered_at') DESC,source_id DESC LIMIT ?", params).fetchall()
+                """ + scope_clause + bot_clause + id_clause + " ORDER BY json_extract(metadata_json,'$.delivered_at') DESC,source_id DESC LIMIT ?", params).fetchall()
         return [deps.event_record(row, score=1.0) for row in rows
                 if not deps.lifecycle().revoked(conn, scope=row["scope"], source_id=row["source_id"], text=row["text"])][:wanted]

@@ -8,6 +8,7 @@ import re
 from collections.abc import Mapping
 
 from shinku.agent.execution_sessions import execution_event
+from .contracts import AgentBoundaryError
 
 
 def process_context(call, context):
@@ -58,6 +59,31 @@ def observe_process(call, handler, context):
     audit = {'source': 'executor_recovery_observation', 'original_status': call.get('status'),
              'execution_session': copy.deepcopy(current), 'observation_only': not bool(session)}
     return proof, audit
+
+
+def verified_read_result(call, handler, context, *, materials, still_authorized):
+    """混合工具须由已注册执行器按原调用和回执认证，认证过程不重发请求。"""
+    verify = getattr(handler, "agent_recovery_read_only", None)
+    if (not callable(verify) or call.get("status") != "ok" or call.get("executed") is not True
+            or process_context(call, context) is None or not still_authorized()):
+        return False
+    data = call.get("data") or {}
+    receipt = data.get("state_updates") if isinstance(data, Mapping) else None
+    try:
+        if not receipt and materials is not None:
+            # 旧调用可能只在材料包保存完整回执。按当前 revision 和原始调用定位，不能借用别的回执。
+            archived = materials.tool_receipt_for_recovery(call, task=context["agent_task_state"],
+                                                          still_authorized=still_authorized)
+            if isinstance(archived, Mapping) and archived.get("execution_status") == "ok":
+                receipt = archived.get("state_updates")
+    except AgentBoundaryError:
+        return False
+    if not isinstance(receipt, Mapping) or receipt.get("verified_effects") or receipt.get("execution_session"):
+        return False
+    try:
+        return verify(call=copy.deepcopy(call), receipt=copy.deepcopy(receipt)) is True
+    except Exception:
+        return False
 
 
 def changed_file_observation(call, handler, context):

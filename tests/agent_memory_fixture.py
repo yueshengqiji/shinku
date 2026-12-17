@@ -35,6 +35,10 @@ def seed(fixture, key, text='请记住：我的合成客户端叫白鸽，来自
     task = new_task(task_id=key, requester=scope.requester, session=scope.session,
         request=text, message_id=key+'-input', contract=None)
     task.update(input_mode='conversation', execution_attempt=1, status=status, tool_calls=list(calls))
+    # seed 绕过 submit/queue；仍按可信 Service 的新任务规则选择并首次保存模式，
+    # 同一值传入进程凭据，不能用缺模式的旧记录冒充可执行会话。
+    execution_mode = service._execution_mode(scope, task, reason='submit')
+    task['execution_mode'] = execution_mode.record()
     task = service.task_store.save(task)
     if status != 'running':
         task['completion'] = {'accepted': True, 'status': status, 'reason': 'synthetic_condition_failed',
@@ -47,7 +51,7 @@ def seed(fixture, key, text='请记住：我的合成客户端叫白鸽，来自
     wb.change('conversation', cid, lambda c: c['turns'].append(turn))
     grant = service._grant(scope, task, 'inspect')
     ctx = execution_context(task, grant, attempt=1, work_id=key)
-    ctx['_agent_conversation_turn'] = ConversationTurn(service, scope, key, 1, grant)
+    ctx['_agent_conversation_turn'] = ConversationTurn(service, scope, key, 1, grant, mode=execution_mode)
     return task, turn, ctx
 
 

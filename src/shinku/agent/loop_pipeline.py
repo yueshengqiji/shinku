@@ -121,6 +121,8 @@ def _prepare_loop(
         state.history_answer.configure(context)
         state.transcript.extend(dict(item) for item in (initial_transcript or []) if isinstance(item, Mapping))
     if not resumed and isinstance(context, Mapping):
+        if context.get("parked_model_decision"):
+            state.progress["model_wait"] = context["parked_model_decision"]
         restored = context.get("agent_restored_tool_calls", ())
         state.tool_calls.extend(dict(item) for item in restored if isinstance(item, Mapping))
     from shinku.agent_runtime.reply_delivery import prepare_state
@@ -147,7 +149,18 @@ def _prepare_loop(
     search_stalled = saved.search_stalled if saved else 0
     prior_progress = context.get("agent_task_state", {}).get("progress", {}) if isinstance(context, Mapping) else {}
     if not resumed:
+        from .investigation import restore_investigation
+        restore_investigation(state, prior_progress)
         # 旧原稿只恢复为资料，不恢复展示许可/审查结论；新请求和执行轮次继续隔离。
+        readback = prior_progress.get('closeout_readback')
+        if readback:
+            state.progress['closeout_readback'] = copy.deepcopy(readback)
+        if prior_progress.get('stalled') and prior_progress.get('stall_notice') in ('pending', 'delivered'):
+            state.progress['stall_notice'] = prior_progress['stall_notice']
+        for key in ('checkpoint_denials', 'checkpoint_corrections'):
+            denials = prior_progress.get(key)
+            if type(denials) is int and 0 < denials <= 3:
+                state.progress[key] = denials
         drafts = prior_progress.get("answer_drafts", [])
         if isinstance(drafts, list) and drafts:
             state.progress["answer_drafts"] = copy.deepcopy(drafts)
@@ -162,6 +175,14 @@ def _prepare_loop(
     if saved:
         saved.progress_ledger = progress_ledger
     round_end = state.rounds + deps.max_rounds() if deps.sliced() else deps.max_rounds()
+    # 切片模式下施加全局轮次上限，防止 revision 无限累加
+    if deps.sliced():
+        hard_limit = deps.global_round_limit()
+        if hard_limit is not None:
+            if round_end > hard_limit:
+                round_end = hard_limit
+            if state.rounds >= hard_limit:
+                state.finalization_only = True
     return AgentLoopRun(
         state=state,
         context=context,

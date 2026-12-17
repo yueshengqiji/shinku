@@ -7,7 +7,7 @@ import pytest
 
 from shinku.agent.task_state import AgentTaskStore
 from shinku.qq.agent_bridge import QQAgentBridge
-from shinku.qq.cards import card_context_complete
+from shinku.qq.cards import card_context_complete, forward_note
 from shinku.qq.chat_flow import ChatFlowController
 from shinku.qq.commands import QQCommandState
 from shinku.qq.host import NapCatHost
@@ -319,6 +319,7 @@ def test_forward_images_are_marked_unread_without_becoming_current_user_attachme
     assert not message.attachments and not message.has_media
     assert '"kind": "image", "status": "not_read"' in message.card_context
     assert "/etc/passwd" not in message.card_context
+    assert forward_note(message.card_context) == "[合并转发聊天记录：未取得正文]"
 
 
 def test_missing_or_partial_card_body_remains_incomplete_in_real_material_package(tmp_path):
@@ -351,3 +352,78 @@ def test_unknown_forward_node_body_and_field_lists_do_not_claim_complete():
     data = {"meta": [{"title": "item"} for _ in range(30)]}
     truncated = IncomingMessage.from_event(event(segment("json", data=json.dumps(data))))
     assert not card_context_complete(truncated.card_context)
+
+
+@pytest.mark.parametrize("group", [False, True])
+def test_empty_forward_has_same_identity_in_prompt_and_archived_turn(group):
+    from types import SimpleNamespace
+    from shinku.qq.turn_preparation import _record_user_messages
+
+    message = NapCatHost(forward_fetcher=lambda _: forwarded()).handle_event(
+        event(segment("forward", id="fixture-resource"), group=group), at=10).ingress.message
+    current = replace(as_turn(message), visual_inputs=((message.message_id, ()),))
+    saved = []
+    deps = SimpleNamespace(memory_service=SimpleNamespace(record_turn=lambda **row: saved.append(row)),
+                           memory_message_meta=lambda *args, **kwargs: {}, message_mentions_bot=lambda _: False)
+    _record_user_messages(current, {}, deps)
+    note = "[合并转发聊天记录：未取得正文]"
+    assert saved[0]["text"] == note
+    assert note in transcript(current)[0]["content"]
+
+
+def test_forward_note_distinguishes_read_partial_and_wrapped_empty():
+    complete = IncomingMessage.from_event(event(segment("forward", content=[node("外部原话")])))
+    partial = IncomingMessage.from_event(event(segment("forward", content=[node("外部原话"), {}])))
+    wrapped = IncomingMessage.from_event(event(segment("xml", data='<msg serviceID="35"/>')))
+    assert forward_note(complete.card_context) == "[合并转发聊天记录：已取得正文]"
+    assert forward_note(partial.card_context) == "[合并转发聊天记录：正文仅部分可读]"
+    assert forward_note(wrapped.card_context) == "[合并转发聊天记录：未取得正文]"
+    assert not forward_note(IncomingMessage.from_event(event(bili())).card_context)
+
+
+def test_private_empty_forward_and_followup_keep_actual_source(tmp_path):
+    from shinku.memory import MemoryPolicy, MemoryRouter, MemoryService, MemoryStore
+    from shinku.memory.projection.contracts import ProjectionPolicy
+    from shinku.qq.delivery import DeliveryResult
+
+    memory = MemoryService(store=MemoryStore(tmp_path / "memory.sqlite"), router=MemoryRouter(),
+                           policy=MemoryPolicy(passive_observe_private=True, projection=ProjectionPolicy(
+                               enabled=True, retrieval_strategy="model")))
+    chat = Chat([{"kind": "final", "text": "我只收到了转发卡片。"}])
+    sent = []
+    bridge = QQAgentBridge(runtime=chat, system_prompt="角色夹具", memory_service=memory,
+                           sender=lambda m: sent.append(m) or DeliveryResult(True, "sent", (f"receipt-{len(sent)}",)),
+                           task_store=AgentTaskStore(tmp_path / "tasks.sqlite"))
+    replies = []
+    dispatcher = NapCatTurnDispatcher(handler=lambda turn: replies.append(bridge.handle_turn(turn)),
+        flush_batch=lambda: host.ingress.flush(), timer_factory=_FakeTimer)
+    host = NapCatHost(forward_fetcher=lambda _: forwarded(), turn_dispatcher=dispatcher)
+    try:
+        first = host.handle_event(event(segment("forward", id="fixture-resource", content=[])), at=10)
+        message = first.ingress.message
+        assert memory.observe_message(message)
+        observation = memory.store.observation_for_message(scope="private:fixture-user", message_id=message.message_id)
+        assert observation.text == "[合并转发聊天记录：未取得正文]"
+        dispatcher.flush()
+        assert replies[0].reason == "forward_body_unavailable" and not chat.calls
+        assert "合并转发" in replies[0].final_text and len(sent) == 1
+        host.handle_event(event(segment("text", text="刚才那份你看到了吗？"), message_id="next"), at=20)
+        dispatcher.flush()
+        prompt = chat.calls[0]["user_prompt"]
+        assert "[合并转发聊天记录：未取得正文]" in prompt
+        assert "[图片附件]" not in prompt
+    finally:
+        bridge.task_store.close()
+        bridge.conversation_runtime.close()
+        memory.projection.stop()
+        memory.store.stop_embedding_worker()
+        memory.lifecycle_review.stop()
+
+
+def test_empty_forward_does_not_swallow_caption_or_other_material():
+    from shinku.qq.cards import empty_forward_only, with_forward_notes
+
+    message = NapCatHost(forward_fetcher=lambda _: forwarded()).handle_event(event(
+        segment("forward", id="fixture-resource"), segment("text", text="还有另一个问题。")), at=10).ingress.message
+    assert not empty_forward_only(as_turn(message))
+    assert with_forward_notes(message.text, (message,)) == "还有另一个问题。\n[合并转发聊天记录：未取得正文]"

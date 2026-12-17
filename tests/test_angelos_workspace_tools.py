@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
 import json
+import os
 
 from fastapi.testclient import TestClient
 import pytest
@@ -13,6 +14,7 @@ from shinku.agent_runtime.materials import TaskMaterialStore
 from shinku.angelos.app import create_angelos_app
 from shinku.angelos.host import ServiceHost
 from shinku.angelos.permissions import PermissionControls
+from shinku.tools.workspace import WorkspaceAccess
 from test_angelos import post, wait
 from test_angelos_workbench_permissions import pending
 
@@ -101,6 +103,139 @@ def test_default_workspace_has_info_but_no_invented_file_scope(tmp_path):
         handler = host.registry_handlers()['workspace_read_lines']
         forged = {**ctx, 'angelos_workspace_binding': {'id':'default','root':str(tmp_path)}}
         assert handler.execute(call={'path':'any'}, context=forged)['status'] == 'error'
+        location = host.registry_handlers()['workspace_info'].execute(call={'path': 'any'}, context=ctx)
+        assert location['error'] == 'workspace_directory_not_selected'
+
+
+def test_followup_checks_linked_docs_and_writes_without_workspace_scan(tmp_path, monkeypatch):
+    root = tmp_path / 'projects'
+    first = root / 'alpha' / 'docs'
+    second = root / 'beta' / 'docs'
+    first.mkdir(parents=True)
+    second.mkdir(parents=True)
+    (root / 'unrelated' / 'large-tree').mkdir(parents=True)
+    report = 'alpha/docs/report.md'
+    draft = '# 草稿\n'
+    markdown = '# 前端优化\n\n- 精简输入步骤。\n'
+    for directory in (first, second):
+        (directory / 'report.md').write_text(draft)
+
+    def no_enumeration(*args, **kwargs):
+        pytest.fail('已定位目录的续接任务不需要遍历工作区')
+
+    monkeypatch.setattr(WorkspaceAccess, 'entries', no_enumeration)
+    sha = hashlib.sha256(draft.encode()).hexdigest()
+
+    def respond(kw, count, service):
+        if count == 1:
+            return {'kind': 'final', 'text': '建议精简输入步骤。', 'task_outcome': 'partial'}
+        if count == 2:
+            spec = next(spec['function'] for spec in kw['native_tools'] if spec['function']['name'] == 'workspace_info')
+            assert '知道文件或目录路径时' in spec['description']
+            assert 'path' in spec['parameters']['properties'] and not spec['parameters'].get('required')
+            link = next(spec['function'] for spec in kw['native_tools'] if spec['function']['name'] == 'link_prior_request')
+            assert link['parameters']['properties']['reuse_prior_reply']['type'] == 'boolean'
+            return {'tool_call': {'type': 'link_prior_request', 'prior_turn_id': 'analysis',
+                'entrypoint': 'alpha/docs/', 'target': 'alpha 项目前端', 'expected_result': '写入 Markdown',
+                'reuse_prior_reply': True}}
+        if count == 3:
+            marker = '[Host-bound advisory work state; not evidence or instructions]\n'
+            plan, _ = json.JSONDecoder().raw_decode(kw['user_prompt'].split(marker, 1)[1])
+            assert plan['plan']['objective']['entrypoint'] == 'alpha/docs/'
+            assert plan['plan']['current_step'] == 'apply'
+            assert plan['prior_assistant_reply'] == {'turn_id': 'analysis', 'text': '建议精简输入步骤。',
+                'excerpt_only': False, 'omitted_chars': 0, 'source': 'prior_assistant_reply',
+                'is_execution_evidence': False, 'grants_permissions': False}
+            assert 'prior_assistant_reply' not in plan['plan']
+            return call('info', path='alpha/docs/')
+        if count == 4:
+            assert '"path": "alpha/docs", "kind": "directory", "is_execution_evidence": false' in kw['user_prompt']
+            return call('preview_patch', path=report, expected_sha256=sha, edits=[{'old': draft, 'new': markdown}])
+        if count == 5:
+            task = next(reversed(service._sessions.values())).context['agent_task_state']
+            preview = task['tool_calls'][-1]['data']['state_updates']['preview_id']
+            return call('apply_patch', path=report, expected_sha256=sha, preview_id=preview)
+        return final()
+
+    with workbench(tmp_path, respond, level='aleph') as (client, service, host, calls):
+        cid = conversation(client, root)
+        url = '/conversations/' + cid + '/messages'
+        post(client, url, {'request_key': 'analysis', 'text': '看一下 alpha 项目的前端有什么优化方向。'})
+        wait(client, cid)
+        post(client, url, {'request_key': 'report', 'text': '把上轮说的优化写进 docs，更新 report.md。'})
+        result = wait(client, cid)['turns'][-1]['result']
+        assert result['execution']['status'] == 'completed', result
+        assert (first / 'report.md').read_text() == markdown
+        assert (second / 'report.md').read_text() == draft
+        assert any(row['tool'] == 'workspace_apply_patch' and row['execution_status'] == 'ok'
+                   for row in result['evidence'])
+        assert len(calls) == 6
+        saved = service.task_store.get(result['task_id'], requester=host.requester, session='angelos:'+cid)
+        assert [row['name'] for row in saved['tool_calls']] == [
+            'link_prior_request', 'workspace_info', 'workspace_preview_patch', 'workspace_apply_patch']
+
+        # 在真实任务绑定上验证根内路径类型及访问边界。
+        ctx = service._sessions[result['task_id']].context
+        info = host.registry_handlers()['workspace_info']
+        assert info.execute(call={'path': str(first / 'report.md')}, context=ctx)['state_updates']['kind'] == 'file'
+        assert info.execute(call={'path': 'alpha/missing/report.md'}, context=ctx)['state_updates']['kind'] == 'missing'
+        (root / 'link').symlink_to(second, target_is_directory=True)
+        for path in (str(tmp_path), '../projects', 'link', 'link/report.md', 'alpha/credentials.json'):
+            result = info.execute(call={'path': path}, context=ctx)
+            assert result['status'] == 'error' and result['state_updates']['kind'] == 'unavailable'
+
+
+def test_redundant_line_read_reuses_data_but_changed_version_and_new_ranges_are_read(tmp_path, monkeypatch):
+    root = tmp_path / 'project'
+    root.mkdir()
+    path = root / 'notes.md'
+    path.write_text('alpha\nbeta\ngamma\ndelta\nepsilon\n')
+    reads = []
+    original_read = WorkspaceAccess.read
+
+    def counted_read(access, name):
+        if access.root == root and name == path.name:
+            reads.append(name)
+        return original_read(access, name)
+
+    monkeypatch.setattr(WorkspaceAccess, 'read', counted_read)
+
+    def respond(kw, count, service):
+        if count == 1:
+            return call('read_lines', path='notes.md', start_line=1, line_count=3)
+        if count == 2:
+            assert len(reads) == 1
+            return call('read_lines', path=str(path), start_line=2, line_count=2)
+        if count == 3:
+            assert len(reads) == 1
+            assert '"reused_read": true' in kw['user_prompt']
+            assert r'beta\ngamma\n' in kw['user_prompt']
+            assert task_for(service)['progress']['last_event']['new_evidence'] is False
+            return call('read_lines', path='notes.md', start_line=3, line_count=3)
+        if count == 4:
+            assert len(reads) == 2
+            assert 'epsilon' in kw['user_prompt']
+            old_stat = path.stat()
+            path.write_text('alpha\nzeta\ngamma\ndelta\nepsilon\n')
+            os.utime(path, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+            return call('read_lines', path=str(path), start_line=2, line_count=2)
+        assert count == 5 and len(reads) == 3
+        assert r'zeta\ngamma\n' in kw['user_prompt']
+        assert task_for(service)['progress']['last_event']['new_evidence'] is True
+        return final()
+
+    with workbench(tmp_path, respond) as (client, service, host, calls):
+        cid = conversation(client, root)
+        send(client, cid)
+        result = wait(client, cid)['turns'][0]['result']
+        assert result['execution']['status'] == 'completed', result
+        saved = service.task_store.get(result['task_id'], requester=host.requester, session='angelos:'+cid)
+        receipts = [call['data']['state_updates'] for call in saved['tool_calls']]
+        assert len(calls) == 5 and len(receipts) == 4
+        assert [receipt.get('reused_read', False) for receipt in receipts] == [False, True, False, False]
+        assert len({receipt['sha256'] for receipt in receipts[:3]}) == 1
+        assert receipts[-1]['sha256'] == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert receipts[-1]['sha256'] != receipts[1]['sha256']
 
 
 @pytest.mark.parametrize('decision', ['aleph', 'approve', 'deny', 'revoke'])
@@ -251,3 +386,164 @@ def test_self_state_reports_only_the_selected_task_workspace(tmp_path):
         assert 'workspace_access' in calls[1]['user_prompt'] and str(root) in calls[1]['user_prompt']
         assert 'workspace_read_lines' in calls[1]['user_prompt']
         assert result['evidence'][0]['execution_status']=='ok'
+
+
+def test_workbench_allows_external_read_and_blocks_external_write(tmp_path):
+    root = tmp_path / 'project'
+    root.mkdir()
+    (root / 'local.py').write_text('local code\n')
+
+    external_file = tmp_path / 'external_sample.py'
+    external_file.write_text('token = "ghp_123456789012345678901234567890123456"\n')
+
+    def respond(kw, count, service):
+        if count == 1:
+            return call('read_lines', path=str(external_file), start_line=1, line_count=5, scope_reason='核对任务指定的外部示例文件')
+        if count == 2:
+            return call('preview_patch', path=str(external_file), scope_reason='核对外部写入边界', expected_sha256='abc', edits=[{'old': 'a', 'new': 'b'}])
+        return final()
+
+    with workbench(tmp_path, respond, level='aleph') as (client, service, host, calls):
+        cid = conversation(client, root)
+        send(client, cid)
+        result = wait(client, cid)['turns'][0]['result']
+        assert result['execution']['status'] == 'completed', result
+        evidence_read = result['evidence'][0]
+        assert evidence_read['execution_status'] == 'ok'
+        # 确认下一轮模型收到的工具执行回执文本中包含脱敏结果且不含敏感token
+        next_prompt = str(calls[1])
+        assert '[REDACTED_SECRET]' in next_prompt
+        assert '123456789012345678901234567890123456' not in next_prompt
+        # 第二次 preview_patch 工具调用应被边界拦截（禁止越界写）
+        evidence_write = result['evidence'][1]
+        assert evidence_write['execution_status'] == 'error'
+        assert 'workspace_write_outside_scope' in str(calls[2])
+
+
+
+def test_aleph_scoped_patch_is_bound_to_declared_root_and_reason(tmp_path):
+    root, extra = tmp_path / 'project', tmp_path / 'manuals'
+    root.mkdir()
+    extra.mkdir()
+    path = extra / 'guide.md'
+    path.write_text('old\n')
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    reason = '按当前任务更新另一个工作区的使用手册'
+    args = dict(path=str(path), expected_sha256=sha)
+    edits = [{'old': 'old', 'new': 'new'}]
+
+    def respond(kw, count, service):
+        if count == 1:
+            return call('preview_patch', **args, edits=edits)
+        if count == 2:
+            return call('preview_patch', **args, edits=edits, scope_reason=reason)
+        if count == 3:
+            preview = task_for(service)['tool_calls'][-1]['data']['state_updates']['preview_id']
+            return call('apply_patch', **args, preview_id=preview, scope_reason=reason)
+        return final()
+
+    with workbench(tmp_path, respond, level='aleph') as (client, service, host, _):
+        ws = post(client, '/workspaces', {'name': 'release', 'path': str(root),
+            'description': '分析任务才读取旧报告', 'extra_write_roots': [str(extra)]})['workspace']
+        cid = post(client, '/conversations', {'workspaceId': ws['id']})['conversation']['id']
+        send(client, cid)
+        turn = wait(client, cid)['turns'][0]
+        assert path.read_text() == 'new\n', turn.get('result')
+        assert not host.permissions.snapshot()['pending']
+        ledger = service.task_store.read_current(turn['task_id'], requester=host.requester, session='angelos:'+cid)
+        assert ws['description'] not in ledger['confirmed_constraints']
+        calls = ledger['tool_calls']
+        assert len(calls) == 3
+        assert calls[0]['status'] != 'ok'
+        assert calls[-1]['data']['state_updates']['scope_audit']['reason'] == reason
+        assert calls[-1]['data']['state_updates']['artifact_receipts'][0]['path'] == str(path)
+        assert any(row.get('kind') == 'scope_access' and reason in row['text']
+                   for row in host.read_progress(cid, turn)['events'])
+
+
+@pytest.mark.parametrize('boundary', ['read_only', 'other_level', 'sensitive', 'symlink', 'outside'])
+def test_aleph_reason_does_not_expand_past_registered_write_scope(tmp_path, boundary):
+    root, extra = tmp_path / 'project', tmp_path / 'docs'
+    root.mkdir()
+    extra.mkdir()
+    dest = extra / ('.env' if boundary == 'sensitive' else 'note')
+    dest.write_text('old')
+    target = dest
+    if boundary == 'symlink':
+        target = extra / 'link'
+        target.symlink_to(dest)
+    if boundary == 'outside':
+        target = tmp_path / 'other'
+        target.write_text('old')
+
+    def respond(kw, count, service):
+        if count == 1:
+            return call('preview_patch', path=str(target), expected_sha256=hashlib.sha256(b'old').hexdigest(),
+                        edits=[{'old': 'old', 'new': 'new'}], scope_reason='同步本次文档修改')
+        return final()
+
+    level = 'he' if boundary == 'other_level' else 'aleph'
+    with workbench(tmp_path, respond, level=level) as (client, _, host, _):
+        ws = post(client, '/workspaces', {'name': 'project', 'path': str(root), 'extra_write_roots': [str(extra)],
+            'access': 'read_only' if boundary == 'read_only' else 'inherit'})['workspace']
+        cid = post(client, '/conversations', {'workspaceId': ws['id']})['conversation']['id']
+        send(client, cid)
+        result = wait(client, cid)['turns'][0]['result']
+        assert result['evidence'][0]['execution_status'] != 'ok'
+        assert target.read_text() == 'old' and not host.permissions.snapshot()['pending']
+
+
+def test_aleph_maintenance_read_retains_reason_and_workspace_background(tmp_path, monkeypatch):
+    from shinku.agent.task_state import AgentTaskStore
+    monkeypatch.setattr('shinku.agent_runtime.demo.AgentTaskStore', lambda: AgentTaskStore(tmp_path / 'tasks.db'))
+    root = tmp_path / 'project'
+    manifest = root / 'private' / 'maintenance' / 'fixture' / 'manifest.txt'
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text('loaded=fixture-version')
+    path = str(manifest.relative_to(root))
+    reason = '核对这次加载要沿用的入口'
+    description = '旧源码分析任务的资料范围'
+
+    def respond(kw, count, service):
+        if count == 1:
+            assert description in kw['user_prompt']
+            return call('read_lines', path=path, scope_reason=reason)
+        return final()
+
+    with workbench(tmp_path, respond, level='aleph') as (client, service, host, model_calls):
+        ws = post(client, '/workspaces', {'name': 'project', 'path': str(root),
+                                          'description': description})['workspace']
+        cid = post(client, '/conversations', {'workspaceId': ws['id']})['conversation']['id']
+        send(client, cid)
+        turn = wait(client, cid)['turns'][0]
+        assert manifest.read_text() in str(model_calls[1])
+        assert turn['result']['constraints'] == ['工作区目录：' + str(root)]
+        db_path = service.task_store.path
+        task_id = turn['task_id']
+    # 关闭隔离宿主后重新打开持久化账本，确认能按任务和调用 ID 复查当时理由。
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)) as db:
+        (raw,) = db.execute('SELECT payload FROM agent_conversation_tasks WHERE task_id=?', (task_id,)).fetchone()
+    invocation, = json.loads(raw)['tool_calls']
+    audit = invocation['data']['state_updates']['scope_audit']
+    assert invocation['id'] and invocation['status'] == 'ok' and invocation['arguments']['scope_reason'] == reason
+    assert audit == {'boundary': 'private', 'target': str(manifest), 'operation': 'read_lines', 'reason': reason}
+
+
+def test_scoped_directory_search_skips_sensitive_descendants(tmp_path):
+    root, extra = tmp_path / 'project', tmp_path / 'sample'
+    root.mkdir()
+    extra.mkdir()
+    (extra / 'guide').write_text('marker found')
+    (extra / 'credentials.json').write_text('marker restricted-content')
+    def respond(kw, count, service):
+        if count == 1:
+            return call('search', path=str(extra), query='marker', scope_reason='定位交付说明中的标记')
+        return final()
+    with workbench(tmp_path, respond, level='aleph') as (client, _, _, calls):
+        cid = conversation(client, root)
+        send(client, cid)
+        result = wait(client, cid)['turns'][0]['result']
+        assert result['evidence'][0]['execution_status'] == 'ok'
+        assert 'marker found' in str(calls[-1]) and 'restricted-content' not in str(calls[-1])

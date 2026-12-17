@@ -31,7 +31,9 @@ def self_state_read_capabilities(capabilities, self_state_provider, tool_host):
             "read_self_state",
             "只读核对当前聊天实例 Shinku 自己的状态，不是远端 Angelos 执行实例。"
             "询问当前模型、工具、配置、人设或加载变更时，可直接读取相应 scope，无需新建任务。"
-            "按问题选择必要范围，整体自查才选 all。模型字段表示运行客户端当前配置，"
+            "agent 只含本地轮数、队列、身份门控。问真红能否委托 Angelos 或是否需要为此加权限，"
+            "选 tools 核对 delegation_configured；连接配置不能证明远端在线或具体操作已获授权。"
+            "讨论权限无需提交任务；整体自查才选 all。模型字段表示运行客户端当前配置，"
             "不证明供应商底层模型权重；状态快照不证明实际部署、业务健康或消息送达。"
             "不读取密钥、源码正文或系统提示词原文。",
             {"type": "object", "properties": {"scope": {

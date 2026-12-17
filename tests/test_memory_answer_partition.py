@@ -75,8 +75,8 @@ def test_actual_reader_keeps_audited_partial_and_passes_main_model_clock(bridge_
     chat.call_chat_json=call
     reply=bridge(turn("那个安排现在还有效吗？",mid="bound-partial"))
     assert reply.agent_status=="completed" and reply.final_text==KNOWN+UNKNOWN
-    assert len(chat.calls)==2
-    main=chat.calls[1]["user_prompt"]
+    assert len(chat.calls)==3
+    main=chat.calls[2]["user_prompt"]
     lines=[json.loads(line) for line in main.splitlines() if line.startswith('{"')]
     clocks=[line['read_at'] for line in lines if 'read_at' in line]
     assert clocks and clocks[-1]['unix']==NOW
@@ -90,7 +90,7 @@ def test_semantic_rejection_has_one_rewrite_and_independent_recheck(bridge_facto
     bridge,chat,_,_=bridge_factory(entry,"accepted",answer=KNOWN+UNKNOWN)
     reply=bridge(turn("后来有改动吗？",mid="no-review"))
     assert reply.agent_status=="completed" and reply.final_text==KNOWN+UNKNOWN
-    assert len(chat.calls)==2 and chat.payload is None
+    assert len(chat.calls)==3 and chat.payload is None
     assert all("history-evidence" not in c.get("prompt_cache_key","") for c in chat.calls)
 
 
@@ -100,7 +100,7 @@ def test_second_rejection_stops_without_more_reads_or_rewrites(bridge_factory,en
     memory.store.forget(scope="private:owner",record_id="",query="写长篇",now=NOW)
     reply=bridge(turn("之前同意过吗？",mid="not-found"))
     assert reply.agent_status=="partial" and "肯定答案" not in reply.final_text
-    assert len(chat.calls)==1 and chat.payload is None
+    assert len(chat.calls)==2 and chat.payload is None
 
 
 def test_formal_planner_retains_the_same_audited_partial_contract():

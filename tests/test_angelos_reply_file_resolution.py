@@ -32,7 +32,7 @@ def test_reply_relative_paths_find_nested_project_and_deduplicate_roots(coding):
     for i,path in enumerate(paths):
         reply_link(c,path)
         c.page.locator('#code-editor .cm-content').last.filter(has_text=f'CONTENT_{i}').wait_for()
-        assert c.page.evaluate('activeWorkspaceId')==c.workspace['id']
+        assert c.page.evaluate('state.activeWorkspaceId')==c.workspace['id']
     assert not c.calls
 
 
@@ -51,7 +51,7 @@ def test_existing_current_file_wins_and_ambiguous_missing_file_requires_selectio
     assert c.page.locator('#code-path').inner_text()=='sample.py'
     choices.filter(has_text='two ·').click()
     c.page.locator('#code-editor .cm-content').last.filter(has_text='two').wait_for()
-    assert c.page.evaluate('activeWorkspaceId')==c.workspace['id']
+    assert c.page.evaluate('state.activeWorkspaceId')==c.workspace['id']
 
 
 def test_missing_file_fallback_preserves_draft_and_propagates_nonmissing_error(coding):

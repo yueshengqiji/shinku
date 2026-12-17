@@ -53,7 +53,8 @@ def stream_sdk(script, monkeypatch, *, allow_summary=False):
     with httpx.Client(transport=httpx.MockTransport(handle), trust_env=False) as http:
         with OpenAI(api_key='offline-synthetic', base_url='https://offline.invalid/v1',
                     max_retries=0, http_client=http) as client:
-            client._shinku_protocol = 'openai'
+            # 正式构造器只提供规范属性；测试必须覆盖生产分支，不靠旧别名启用流。
+            client.protocol = 'openai'
             base = FixtureRuntime(client.chat.completions.create)
             base.chat = base.aux = ModelBundle(client, 'deepseek-flash'); base.incremental_json_supported = True
             base._swap_lock = threading.RLock()
@@ -191,3 +192,44 @@ def test_time_budget_stops_an_inflight_stream_before_decision(monkeypatch):
         with host.bind_task('task'), bind_task_budget(budget):
             with pytest.raises(TaskBudgetExceeded, match='task_time_budget_exhausted'): call(host)
         assert len(calls) == 1 and closed
+
+
+def test_repeated_tool_name_and_missing_id_are_handled_robustly(monkeypatch):
+    """兼容GLM/OneAPI等网关：逐块重复发送完整工具名与ID，且防御缺失ID或重复ID。"""
+    seen = []
+    tool_name = "workspace_file_stat"
+    call_id = "call_glm_001"
+    arg1 = '{"path": '
+    arg2 = '"notes.txt"}'
+
+    def script():
+        # 模拟 GLM 网关行为：在多个分块中都带完整的 name 和 id，但 arguments 是增量分片
+        yield delta({'tool_calls': [{'index': 0, 'id': call_id, 'type': 'function',
+                                    'function': {'name': tool_name, 'arguments': arg1}}]})
+        yield delta({'tool_calls': [{'index': 0, 'id': call_id, 'function': {'name': tool_name, 'arguments': arg2}}]})
+        # 同时下发第二个工具调用，但网关没有给 id（或给出与前一个重复的 id）
+        yield delta({'tool_calls': [{'index': 1, 'id': '', 'type': 'function',
+                                    'function': {'name': 'workspace_file_read', 'arguments': '{"path": "foo"}'}}]})
+        yield delta(finish='tool_calls')
+        yield USAGE
+
+    with stream_sdk(script, monkeypatch) as (base, calls, closed):
+        host = AngelosRuntime(base, ReasoningView())
+        tools = [
+            {'type': 'function', 'function': {'name': 'workspace_file_stat', 'parameters': {'type': 'object'}}},
+            {'type': 'function', 'function': {'name': 'workspace_file_read', 'parameters': {'type': 'object'}}},
+        ]
+        with host.bind_task('task'):
+            answer = call(host, native_tools=tools, provider_message_sink=seen.append)
+        assert closed and len(seen) == 1
+        t_calls = seen[0]['tool_calls']
+        assert len(t_calls) == 2
+        # 验证工具名没有被无脑拼接倍增（防止超过 128 字符限制）
+        assert t_calls[0]['function']['name'] == tool_name
+        assert t_calls[0]['id'] == call_id
+        assert t_calls[0]['function']['arguments'] == arg1 + arg2
+        # 验证缺失 ID 的第二个工具调用被自动分配了合法唯一的 call_id，且不与第一个冲突
+        assert t_calls[1]['function']['name'] == 'workspace_file_read'
+        assert t_calls[1]['id'].startswith('call_')
+        assert t_calls[1]['id'] != call_id
+        assert NATIVE_TOOL_CALL_FIELD in answer

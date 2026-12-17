@@ -7,6 +7,7 @@ from dataclasses import replace
 import sqlite3
 
 from .contracts import Deadline
+from .exchanges import local_families
 from .sources import connection
 from .view import admissible, time_iso
 
@@ -15,7 +16,7 @@ def source_catalog(projector, request, deadline, *, limit=8):
     """主人私聊的相关/近期来源目录；发现位置不等于读取正文或确认事实。"""
     owner_scope = "private:master"
     if not request.scope.startswith("private:") or owner_scope not in request.allowed_scopes or limit <= 0:
-        return [], (), 0
+        return [], (), 0, ()
     with connection(projector.store, deadline) as conn:
         current = projector.sources.turn_position(conn, request)
         cutoff = min(request.now, current["created_at"]) if current else request.now
@@ -64,16 +65,20 @@ def source_catalog(projector, request, deadline, *, limit=8):
     rows = projector.sources.read(tuple(handles), request, deadline)
     live = {row.record_id:row for row in rows if row is not None and admissible(row, request)}
     related_ids = [h[0] for h in related if h[0] in live]
-    # 窗口外的本人原话优先提供位置，助手原话仍可供命名/旧答复核对，不能升级为用户事实。
-    rank = {rid:i for i,rid in enumerate(related_ids)}
-    related_ids.sort(key=lambda rid:(live[rid].created_at>=cutoff-projector.policy.recent_seconds,
-        live[rid].metadata.get('role')=='assistant',rank[rid]))
+    # 目录沿用相关性顺序；不把窗口外的旧话统一提前。同等文本命中由检索器按时间排。
+    # 同一发言的原件与主人共享副本只占一个相关位置。
+    distinct = {}
+    for rid in related_ids:
+        row = live[rid]
+        origin = (row.metadata.get("owner_source_scope", row.scope), row.source_id.removeprefix("owner:") or rid)
+        distinct.setdefault(origin, rid)
+    related_ids = list(distinct.values())
     selected = list(dict.fromkeys([*related_ids[:3],*(h[0] for h in recent if h[0] in live)]))[:min(8,limit)]
     catalog, dependencies = [], []
     for rid in selected:
         row=live[rid]
         meta = row.metadata
-        # 原文必须由 memory_search 补读；目录不生成主题摘要，也不暗示已理解其内容。
+        # 目录本身不带正文；同会话问答另经原件核验，其他正文可由 memory_search 补读。
         catalog.append(dict(record_id=row.record_id, scope=row.scope, source_version=meta["source_version"],
             origin_scope=meta.get("owner_source_scope",row.scope), saved_at=time_iso(row.created_at),
             author=str(meta.get("sender_id") or ""), role=str(meta.get("role") or "user"),
@@ -82,4 +87,6 @@ def source_catalog(projector, request, deadline, *, limit=8):
                          'user_statement' if meta.get('role')=='user' else 'unknown_author'),
             content_available=True, content_not_read_in_prompt=True, execution_authority=False))
         dependencies.append((row.record_id, row.scope, meta["source_version"]))
-    return catalog, tuple(dependencies), len(handles)
+    # 跨会话命中仍然只给目录；本会话相关定位可沿真实问答键寻找同一次交流的原件。
+    families = local_families((live[rid] for rid in related_ids[:3]), request)
+    return catalog, tuple(dependencies), len(handles), families

@@ -648,7 +648,7 @@ class MemoryStore:
 
     def delivered_group_activity(
         self, *, start_at: int, end_at: int, now: int, scope: str = "",
-        self_id: str = "", limit: int = 8,
+        self_id: str = "", limit: int = 8, record_ids: tuple[str, ...] | None = None,
     ) -> list[MemoryRecord]:
         """Candidates are ONLY the bot's receipt-backed group replies.
 
@@ -661,7 +661,7 @@ class MemoryStore:
             now=now,
             scope=scope,
             self_id=self_id,
-            limit=limit,
+            limit=limit, record_ids=record_ids,
             deps=self._store_delivery_dependencies(),
         )
 

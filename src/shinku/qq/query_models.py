@@ -16,7 +16,9 @@ from .public_query_feedback import PublicQueryFeedback
 from .turn_models import QQTurnEffects
 from .turns import QQTurn
 
-PUBLIC_QUERY_MAX_TOOLS = 3
+PUBLIC_QUERY_MAX_BATCH = 3  # 旧分流协议的单批宽度；已审核的聊天读取逐项计费。
+PUBLIC_QUERY_MAX_SECONDS = 90.0
+PUBLIC_QUERY_MODEL_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -34,15 +36,29 @@ class QQModelCallDependencies:
     source_projection: Callable[..., Any] | None = None
 
     def call_json(self, *, trace_id: str = "", allow_stream: bool = True,
-                  relevance_guard: Callable[[str], str] | None = None, source_context=None, **options):
+                  relevance_guard: Callable[[str], str] | None = None, source_context=None, call_phase="", **options):
         from .model_stream import call_reply_model
         from .dialogue_grounding import capture_sources
         before = capture_sources(self, source_context, phase="before_generation", trace_id=trace_id) if source_context is not None else None
         if source_context is not None and before is None:
             source_context["qq_dialogue_sources_changed"] = True
             return dict(options["fallback"])
-        response = call_reply_model(self, trace_id=trace_id, allow_stream=allow_stream,
-                                    relevance_guard=relevance_guard, **options)
+        from .autonomous_evaluation import model_call_scope
+        from shinku.llm.request_ledger import bind_provider_call_kind
+        kind = "review" if str(options.get("prompt_cache_key") or "").endswith(":group-attribution:v1") else "main"
+        user_images = options.get("user_images") or []
+        turn = source_context.get("qq_turn") if source_context is not None else None
+        image_source = "direct" if user_images else "none"
+        if getattr(turn, "visual_context_inherited", False):
+            image_source = "inherited"
+        elif any(image.get("reference_kind") == "inherited" for image in user_images if isinstance(image, Mapping)):
+            image_source = "mixed"
+        with bind_provider_call_kind(kind), model_call_scope(options, phase=call_phase):
+            response = call_reply_model(self, trace_id=trace_id, allow_stream=allow_stream,
+                                        request_phase=call_phase,
+                                        image_source=image_source,
+                                        stream_guard_phase="stream" if getattr(turn, "terminal_image_history", None) else "reply",
+                                        relevance_guard=relevance_guard, **options)
         if source_context is not None and (before is None or before != capture_sources(
                 self, source_context, phase="after_generation", trace_id=trace_id)):
             # 只撤销本次候选；不追加模型重写，不恢复已被遗忘的资料。
@@ -81,6 +97,7 @@ class QQQueryDependencies:
     foreground_policy: Any = None
     continue_query: Callable[..., Any] | None = None
     existing_query: Callable[..., Any] | None = None
+    deliver_chat: Callable[..., Any] | None = None
 
 
 @dataclass
@@ -100,12 +117,12 @@ class QQPublicQueryRun:
     safe_specs: list[dict[str, Any]]
     feedback: list[str] = field(default_factory=list)
     envelopes: list[Any] = field(default_factory=list)
-    seen: set[str] = field(default_factory=set)
+    cached_feedback: dict[str, str] = field(default_factory=dict)
     source_read: bool = False
     schema_repaired: bool = False
+    ended_by_model: bool = False
     model_outcome: str = ""
     goal_status: str = "unverified"
-    search_calls: int = 0
     rejection: dict[str, Any] | None = None
     model_error: str = ""
     text: str = "这次没有取得足够的来源资料，还不能确认答案。"
@@ -113,3 +130,13 @@ class QQPublicQueryRun:
     reason: str = "lightweight_public_query_fast_track"
     calls: list[Any] = field(default_factory=list)
     started: float = 0.0
+    # 查询阶段的可信宿主额度；不重置任务总预算，也不包含前置路由耗时。
+    deadline: float = 0.0
+    decision_calls: int = 0
+    provider_requests: int = 0
+    host_failure: bool = False
+    last_request_image_count: int | None = None
+    last_batch_size: int = 0
+    lookup_purpose: str = "answer"
+    reply_if_unresolved: str = ""
+    chat_sources: str | None = None

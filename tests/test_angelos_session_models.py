@@ -167,3 +167,54 @@ def test_failed_selection_does_not_replace_saved_or_running_client(bench,monkeyp
     assert w.store.read('conversation',cid)==before
     assert h.session_models.entries[cid][1] is old and not old.profile.runtime.runtime.closed
     assert made[-1].closed
+
+
+def test_missing_model_refreshes_once_and_blocks_only_the_withdrawn_selection(bench, controls, monkeypatch):
+    """走真实会话、执行器、结构化错误与目录；仅替换供应商网络边界。"""
+    import httpx
+    import openai
+    from shinku.angelos.models import ModelControls
+    from shinku.angelos.session_models import SessionRuntime
+    from shinku.agent_runtime import AgentScope
+
+    workbench, host, client, _ = bench
+    monkeypatch.setattr(controls, 'create_runtime', ModelControls.create_runtime.__get__(controls))
+    monkeypatch.setenv('SHINKU_ANGELOS_NATIVE_TOOL_PROVIDER_ALLOWLIST',
+                       'api.deepseek.com:deepseek-fixture,api.openai.com:fixture-chat')
+    requests, probes = [], []
+
+    def reject(self, *, bundle, **unused):
+        requests.append(bundle.model)
+        raise openai.BadRequestError('synthetic missing model',
+            response=httpx.Response(400, request=httpx.Request('POST', 'https://fixture.invalid')),
+            body={'error': {'code': 'model_not_found'}})
+
+    def catalog(settings):
+        probes.append(settings.chat_model)
+        return [{'id': 'replacement', 'effortLevels': []}]
+
+    monkeypatch.setattr(SessionRuntime, '_dispatch_completion', reject)
+    controls.probe = catalog
+    cid = new(client)
+    path = f'/angelos/api/conversations/{cid}'
+    def send(key):
+        return client.post(path + '/messages', json={'text': '合成问题', 'request_key': key, 'attachments': []})
+    assert send('first').status_code == 200
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        turn = workbench.refresh(cid)['turns'][-1]
+        if turn['stage'] == 'finished':
+            break
+        time.sleep(.02)
+    assert requests == [A['modelId']]
+    assert probes == [A['modelId']]
+    assert '已不在目录中' in json.dumps(turn, ensure_ascii=False)
+    assert send('second').json()['reason'] == 'selected_model_unavailable'
+    assert len(workbench.store.read('conversation', cid)['turns']) == 1
+    assert requests == [A['modelId']]
+    with pytest.raises(ValueError, match='selected_model_unavailable'):
+        host.session_models.for_task(AgentScope(host.session_models.dependencies.requester, 'angelos:' + cid), {})
+    assert host.session_models.ensure(cid) == A
+    assert client.post(path + '/model', json=B).status_code == 200
+    assert workbench._dispatch_model(cid) == B
+    assert controls.selection == A

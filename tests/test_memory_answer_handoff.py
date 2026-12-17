@@ -68,6 +68,10 @@ def read_call(query, *, limit=3):
         'recorded_time': {'start': '', 'end': ''}}}}
 
 
+def check_again(query):
+    return {"action": "read", "detail": "当时约定的称呼", "arguments": {"query": query}}
+
+
 def configure_history(bridge_factory, entry):
     bridge, chat, memory, coordinator = bridge_factory(entry, 'unused', read=False)
     put(memory.store, 'wrong', '错向命名：你想不想换个名字，你现在的名字是我给你起的。', age=6*86400)
@@ -95,8 +99,8 @@ def test_wrong_relationship_can_be_reread_and_original_reaches_final_expression(
         if len(calls) == 2:
             assert '错向命名' in options['user_prompt']
             assert SOURCE not in options['user_prompt']
-            assert {s['function']['name'] for s in options['native_tools']} == {'memory_search'}
-            return read_call('南庭溪 约定称呼')
+            assert not options.get('native_tools')
+            return check_again('南庭溪 约定称呼')
         assert len(calls) == 3 and SOURCE in options['user_prompt']
         return {'kind': 'final', 'text': DRAFT}
     chat.call_chat_json = respond
@@ -129,14 +133,19 @@ def test_reread_is_bounded_readonly_and_never_becomes_a_task(bridge_factory, ent
         calls.append(options)
         if stop == 'other_tool' and len(calls) > 1:
             return {'kind': 'tool', 'tool_call': {'name': 'agent_task_submit', 'arguments': {'goal': '写文件'}}}
-        return read_call('错向命名' if stop != 'limit' else '错向命名 ' + str(len(calls)))
+        if len(calls) == 1:
+            return read_call('错向命名')
+        if len(calls) == 2:
+            return check_again('错向命名' if stop == 'duplicate' else '南庭溪 约定称呼')
+        assert not options.get('native_tools')
+        return read_call('不能再补查')
     chat.call_chat_json = respond
     reply = bridge(turn('你给我选的称呼是什么？', mid='stop-'+stop))
-    assert len(reads) <= 3 and len(calls) <= 4
+    assert len(reads) <= 2 and len(calls) == 3
     if stop == 'duplicate':
         assert len(reads) == 1
     if stop == 'limit':
-        assert len(reads) == 3 and len(calls) == 4
+        assert len(reads) == 2 and len(calls) == 3
     assert not reply.background_task_id and (coordinator is None or not coordinator.list())
 
 
@@ -148,6 +157,8 @@ def test_history_revoked_during_final_expression_is_not_sent(bridge_factory, ent
     calls, sent, expression = [], [], []
     def respond(**options):
         calls.append(options)
+        if len(calls) == 2:
+            return {"action": "answer"}
         return read_call('南庭溪 约定称呼') if len(calls) == 1 else {'kind': 'final', 'text': DRAFT}
     chat.call_chat_json = respond
     class Writer:
@@ -160,7 +171,7 @@ def test_history_revoked_during_final_expression_is_not_sent(bridge_factory, ent
     bridge.sender = lambda output: sent.append(output) or DeliveryResult(True, 'sent', ('not-allowed',))
     reply = bridge(turn('你给我选的称呼是什么？', mid='revoke-expression'))
     assert not reply.sent and sent == [] and len(expression) == 1
-    assert len(calls) == 2 and reply.delivery_status == 'suppressed'
+    assert len(calls) == 3 and reply.delivery_status == 'suppressed'
 
 
 @pytest.mark.parametrize('entry', ['legacy', 'task'])
@@ -174,6 +185,8 @@ def test_found_event_survives_expression_without_an_extra_read(bridge_factory, e
     calls, expressions, sent = [], [], []
     def respond(**options):
         calls.append(options)
+        if len(calls) == 2:
+            return {"action": "answer"}
         return read_call('星环缺口 小说') if len(calls) == 1 else {'kind': 'final', 'text': answer}
     class Writer:
         def call_expression_json(self, **options):
@@ -187,7 +200,7 @@ def test_found_event_survives_expression_without_an_extra_read(bridge_factory, e
     bridge.sender = lambda output: sent.append(output) or DeliveryResult(True, 'sent', ('story-out',))
     reply = bridge(turn('还记得我们说的星环缺口吗？', mid='story-recall'))
     assert reply.sent and reply.final_text == answer
-    assert len(calls) == 2 and len(expressions) == 1 and len(sent) == 1
+    assert len(calls) == 3 and len(expressions) == 1 and len(sent) == 1
 
 
 @pytest.mark.parametrize('entry', ['legacy', 'task'])
@@ -196,11 +209,11 @@ def test_native_sdk_can_request_a_second_scoped_memory_read(bridge_factory, entr
     bridge, chat, memory, coordinator, _ = configure_history(bridge_factory, entry)
     def respond(payload, index):
         messages = '\n'.join(str(m.get('content') or '') for m in payload['messages'])
-        if index <= 2:
-            if index == 2:
-                assert '错向命名' in messages and SOURCE not in messages
-                assert {t['function']['name'] for t in payload['tools']} == {'memory_search'}
-            args = read_call('错向命名' if index == 1 else '南庭溪 约定称呼')['tool_call']['arguments']
+        if index == 2:
+            assert '错向命名' in messages and not payload.get('tools')
+            return dict(role='assistant', content=json.dumps(check_again('南庭溪 约定称呼'))), 'stop'
+        if index == 1:
+            args = read_call('错向命名')['tool_call']['arguments']
             offered = {t['function']['name'] for t in payload['tools']}
             name = 'memory_search' if 'memory_search' in offered else '__shinku_tool_dispatch__'
             if name != 'memory_search':
@@ -219,6 +232,99 @@ def test_native_sdk_can_request_a_second_scoped_memory_read(bridge_factory, entr
     assert not reply.background_task_id and (coordinator is None or not coordinator.list())
 
 
+@pytest.mark.parametrize('case', ['picture', 'streamed', 'filtered', 'empty_history', 'truncated', 'native_cutoff', 'revoked'])
+def test_terminal_picture_and_old_missing_image_reply(bridge_factory, tmp_path, case):
+    import time
+    from shinku.agent_runtime.contracts import AgentScope
+    from shinku.api.pet import _desktop_conversation
+    from shinku.result_expression import ExpressionArchive, ExpressionProfile, ExpressionService, ModelReply
+    from test_chat_response_recovery import sdk_responses
+    from test_public_query_image_reply import attachment, terminal_client, wire_images
+
+    bridge, chat, memory, _ = bridge_factory('task', 'unused', master_user_ids=('owner',))
+    conversation = _desktop_conversation('owner', 'terminal:fixture')
+    old = '上次的色卡图片没收到。'
+    memory.clock = lambda: time.time() - 3600
+    chat.call_chat_json = lambda **options: {'kind': 'final', 'text': old}
+    with terminal_client(tmp_path, bridge) as client:
+        first = client.post('/api/pet/turn', headers={'X-Shinku-Turn': '7' * 32},
+            json={'conversation_id': 'terminal:fixture', 'text': '我上次发的色卡到了吗？'})
+        assert first.json()['reply'] == old
+    memory.clock = time.time
+    answer = '这张色卡是绿色的。图很小，看不出上面有没有字。'
+    rewritten = '我这里没收到色卡。'
+    rewrites = []
+
+    class Writer:
+        def call_expression_json(self, **options):
+            payload = json.loads(options['user_prompt'])
+            rewrites.append(payload)
+            return ModelReply({'binding_hash': payload['binding_hash'], 'text': rewritten})
+
+    bridge.result_expression = ExpressionService(ExpressionArchive(bridge.task_store),
+        ExpressionProfile(Writer(), configuration_id='fixture', content_policy='selective'))
+
+    def read_history(payload):
+        args = read_call('色卡')['tool_call']['arguments']
+        if case == 'empty_history':
+            args['recorded_time'] = {'start': '2001-01-01T00:00', 'end': '2001-01-02T00:00'}
+        if any(t['function']['name'] == 'memory_search' for t in payload['tools']):
+            return dict(name='memory_search', arguments=args)
+        return dict(name='__shinku_tool_dispatch__', arguments=dict(
+            request_kind='query', tool_name='memory_search', arguments=json.dumps(args)))
+
+    def image_reply(_payload):
+        if case == 'revoked':
+            from shinku.api.pet import _message_id
+            mid = _message_id(conversation, '7' * 32)
+            scope = 'private:' + conversation
+            row = memory.store.event_by_source_id(scope=scope, source_id=f'turn:{conversation}:{mid}:assistant')
+            memory.store.forget(scope=scope, record_id=row.record_id, query='', now=int(time.time()))
+        finish = 'length' if case == 'truncated' else 'stop'
+        if case == 'native_cutoff':
+            finish = {'finish_reason': 'stop', 'native_finish_reason': 'max_tokens'}
+        return json.dumps({'kind': 'final', 'text': answer}), finish
+
+    with sdk_responses([read_history, '{"action":"answer"}', image_reply]) as (runtime, requests):
+        if case == 'filtered':
+            runtime._coerce_image_items = lambda images: []
+        chat.call_chat_json = runtime.call_chat_json
+        chat.stream_chat_json = runtime.stream_chat_json
+        bridge.command_state.set_stream_enabled(case in {'streamed', 'native_cutoff'})
+        with terminal_client(tmp_path, bridge) as client:
+            reply = client.post('/api/pet/turn', headers={'X-Shinku-Turn': '8' * 32}, json={
+                'conversation_id': 'terminal:fixture', 'text': '和上次的色卡比，这张是什么颜色？',
+                'attachments': [attachment()]})
+    assert reply.status_code == 200
+    assert len(requests) == 3
+    assert bool(requests[-1].get('stream')) == (case in {'streamed', 'native_cutoff'})
+    assert len(wire_images(requests[-1])) == int(case != 'filtered')
+    if case == 'revoked':
+        assert reply.json()['reason'] == 'reply_sources_unavailable'
+        assert reply.json()['agent_status'] == 'failed' and reply.json()['reply'] != answer and not rewrites
+        return
+    preserve = case in {'picture', 'streamed', 'empty_history'}
+    assert reply.json()['reply'] == (answer if preserve else rewritten)
+    assert len(rewrites) == int(not preserve)
+    stages = bridge.trace_store.snapshot()[0]['stages']
+    record_id = next(s['expression_id'] for s in stages if s['name'] == 'result_expression')
+    record = bridge.result_expression.archive.get(record_id, scope=AgentScope('owner', 'desktop:' + conversation))
+    source = record['canonical_result']
+    assert not source['verification']['accepted'] and 'verified_answer' not in source
+    if case == 'empty_history':
+        assert not source.get('read_observations') and source['verification']['answer_evidence']['source_count'] == 0
+    else:
+        assert old in str(requests[-1]['messages'])
+        assert old in json.dumps(source['read_observations'], ensure_ascii=False)
+    assert record['delivered_content']['text'] == reply.json()['reply']
+    if preserve:
+        assert source['execution_report']['text'] == answer
+        assert source['execution_report']['model_image_count'] == 1
+        assert reply.json()['agent_status'] == 'partial'
+    else:
+        assert 'model_image_count' not in source['execution_report']
+
+
 @pytest.mark.parametrize('entry', ['legacy', 'task'])
 def test_permission_revoked_by_second_read_stops_before_another_generation(bridge_factory, entry):
     bridge, chat, memory, coordinator, _ = configure_history(bridge_factory, entry)
@@ -232,7 +338,7 @@ def test_permission_revoked_by_second_read_stops_before_another_generation(bridg
     memory.inspect = inspect
     def respond(**options):
         calls.append(options)
-        return read_call('错向命名' if len(calls) == 1 else '南庭溪 约定称呼')
+        return read_call('错向命名') if len(calls) == 1 else check_again('南庭溪 约定称呼')
     chat.call_chat_json = respond
     reply = bridge(turn('你给我选的称呼是什么？', mid='revoked-after-read'))
     assert len(reads) == 2 and len(calls) == 2 and reply.agent_status == 'blocked'

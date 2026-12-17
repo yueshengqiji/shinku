@@ -65,6 +65,29 @@ def test_both_modes_store_one_bound_contract_and_recheck_twice(tmp_path, mode, r
 
 
 @pytest.mark.parametrize("mode", ["legacy", "task"])
+@pytest.mark.parametrize("key,value", [("_bot_prompt_source_handles", ()),
+    ("_bot_prompt_source_handles", (("event:old", "private:owner", "v"),)),
+    ("_owner_continuity_signature", None), ("_owner_continuity_signature", "old-signature")])
+def test_retired_dictionary_context_is_rejected_before_model_or_source_reads(tmp_path, monkeypatch, request, mode, key, value):
+    """无现行写入方的旧协议必须显式拒绝，不能把残留键误当成无依赖。"""
+    rig = mode_setup(tmp_path, mode, request)
+    context = {"qq_turn": qq_turn("继续"), key: value}
+    from shinku.qq import reply_sources
+    monkeypatch.setattr(reply_sources, "checked_prompt_snapshot",
+        lambda *args: pytest.fail("退休协议应在读取原件之前被拒绝"))
+    result = rig.bridge._model_call_dependencies().call_json(source_context=context,
+        user_prompt="旧协议候选", fallback={"speech": "fallback"})
+    assert result == {"speech": "fallback"} and not rig.runtime.calls
+    assert context[CONTEXT_DIAGNOSTIC_KEY]["checks"]["before_generation"]["reason"] == "invalid_source_contract"
+
+
+def test_absent_history_contract_is_still_valid_for_plain_dialogue():
+    result = check_context_sources(None, {"qq_turn": qq_turn("你好")},
+        owner_reader=lambda context: pytest.fail("普通对话不读取主人来源"))
+    assert result.valid and result.snapshot == ()
+
+
+@pytest.mark.parametrize("mode", ["legacy", "task"])
 @pytest.mark.parametrize("change,reason", [
     ("expire", "source_expired"), ("forget", "source_revoked"),
     ("edit", "owner_origin_changed"), ("identity", "scope_not_allowed"),

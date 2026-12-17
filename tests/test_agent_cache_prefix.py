@@ -149,7 +149,9 @@ def test_input_budget_counts_only_selected_protocol_without_omitting_sources(mon
     state = AgentState(context={'agent_task_state':{'source_data':[{'id':'source','content':'EXACT_ORIGINAL'}]}})
     parts = module.build_execution_prompt(state)
     limit = len(parts.user_prompt.encode()) + sum(len(x.encode()) for x in parts.system_extra_blocks)
-    monkeypatch.setattr(module, 'EXECUTION_CONTEXT_MAX_BYTES', limit)
+    from shinku.agent_runtime import execution_path
+    # 装配额度由路径选择模块持有；修改旧导入别名不会改变实际预算。
+    monkeypatch.setattr(execution_path, 'EXECUTION_CONTEXT_MAX_BYTES', limit)
     assert 'EXACT_ORIGINAL' in module.build_execution_prompt(state).user_prompt
     with pytest.raises(AgentBoundaryError, match='execution_context_oversized'):
         module.build_execution_prompt(state, native_rules=True)

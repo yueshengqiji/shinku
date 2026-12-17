@@ -84,15 +84,28 @@ class OwnerMemoryTests(unittest.TestCase):
         self.assertFalse(any("只属于我和真红" in item.text for item in context.records))
 
     def test_unrelated_group_chatter_is_not_promoted(self) -> None:
+        # 非主人的群聊闲聊绝对不允许沉淀进主人共享记忆
         self._record(
             conversation_id="g-1",
             conversation_type="group",
             message_id="group-2",
-            text="我在群里和别人讨论，但真红没有参与。",
-            sender_id="u-master",
+            text="其他成员在群里和别人讨论，真红没有参与。",
+            sender_id="u-other",
             shinku=False,
         )
         self.assertFalse(self.service.store.search(query="别人讨论", scope="private:master"))
+
+    def test_master_group_speech_is_promoted_to_owner_memory(self) -> None:
+        # 主管在群里的真实发言即使未@真红，也沉淀入 private:master 以便私聊交接
+        self._record(
+            conversation_id="g-1",
+            conversation_type="group",
+            message_id="group-master-1",
+            text="我在群里说了关于自动化部署的计划。",
+            sender_id="u-master",
+            shinku=False,
+        )
+        self.assertTrue(self.service.store.search(query="自动化部署", scope="private:master"))
 
     def test_recent_owner_handoff_is_owner_only_and_uses_latest_source_conversation(self) -> None:
         current = [1_800_000_000]
@@ -131,12 +144,13 @@ class OwnerMemoryTests(unittest.TestCase):
         self.assertEqual(self.service.recent_owner_handoff(requester_id="u-other"), ())
 
     def test_recent_owner_handoff_excludes_uninvolved_group_chatter(self) -> None:
+        # 非主人的群聊发言绝不进入 recent_owner_handoff
         self._record(
             conversation_id="g-1",
             conversation_type="group",
             message_id="observer-only",
-            text="主人和别人聊了但真红没有参与的内容。",
-            sender_id="u-master",
+            text="其他群成员和别人聊了且真红未参与的内容。",
+            sender_id="u-other",
             shinku=False,
         )
 

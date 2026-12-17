@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import os
 import threading
 import time
@@ -66,12 +67,14 @@ class RuntimeCore:
         self._swap_lock = threading.RLock()
         self.aux = self._make_aux_bundle()
         self.chat = self._make_chat_bundle()
+        self.fallback_chat = self._make_fallback_bundle()
         self._counters_lock = threading.RLock()
         self._counters = {
             "aux_json_calls": 0,
             "chat_json_calls": 0,
             "aux_ndjson_calls": 0,
             "chat_stream_calls": 0,
+            "chat_fallback_model_used": 0,
             "errors": 0,
             "cache_read_tokens": 0,
             "cache_creation_tokens": 0,
@@ -137,13 +140,16 @@ class RuntimeCore:
         self._apply_circuit_policy()
         aux = self._make_aux_bundle()
         chat = self._make_chat_bundle()
+        fallback_chat = self._make_fallback_bundle()
         with self._swap_lock:
             self.aux = aux
             self.chat = chat
+            self.fallback_chat = fallback_chat
         return {
             "status": "reloaded",
             "auxModel": aux.model,
             "chatModel": chat.model,
+            "fallbackModel": fallback_chat.model if fallback_chat else "",
         }
 
     def _apply_circuit_policy(self) -> None:
@@ -183,6 +189,54 @@ class RuntimeCore:
             system_cache_slots=self.runtime_policy.system_cache_slots,
         )
         return ModelBundle(client=client, model=self._env("CHAT_MODEL_NAME"))
+
+    def _make_fallback_bundle(self) -> ModelBundle | None:
+        """构建备选 chat 模型 bundle；用于空返回或服务不可用时的故障转移。"""
+        model = self._env("FALLBACK_CHAT_MODEL_NAME") or self._env("FALLBACK_MODEL_NAME")
+        if model:
+            api_key = self._env("FALLBACK_CHAT_API_KEY") or self._env("CHAT_API_KEY")
+            base_url = self._env("FALLBACK_CHAT_BASE_URL") or self._env("CHAT_BASE_URL")
+            protocol = self._env("FALLBACK_CHAT_API_PROTOCOL") or self._env("CHAT_API_PROTOCOL", "auto")
+            client = build_llm_client(
+                api_key=api_key,
+                base_url=base_url,
+                protocol=protocol,
+                timeout=self.runtime_policy.chat_timeout_seconds,
+                max_retries=0,
+                default_max_tokens=self.runtime_policy.default_max_tokens,
+                system_cache_slots=self.runtime_policy.system_cache_slots,
+            )
+            return ModelBundle(client=client, model=model)
+        # 若未配置专门的 FALLBACK_MODEL，但配置了 AUX_MODEL 且与主模型不同，自动借用 aux
+        aux_model = self._env("AUX_MODEL_NAME")
+        if aux_model and aux_model != self._env("CHAT_MODEL_NAME"):
+            return getattr(self, "aux", None)
+        return None
+
+    def _effective_chat_bundle(self) -> ModelBundle:
+        """在发生空返回等连续故障重试时，根据恢复策略自动切换到备选模型代跑。"""
+        lock = getattr(self, "_swap_lock", None)
+        with (lock if lock is not None else nullcontext()):
+            default_bundle = getattr(self, "chat", None)
+            fallback_bundle = getattr(self, "fallback_chat", None)
+        from .call_recovery import active_recovery
+        recovery = active_recovery()
+        if (
+            recovery is not None
+            and getattr(recovery, "use_fallback_model", False)
+            and fallback_bundle is not None
+            and getattr(fallback_bundle, "model", None)
+            and fallback_bundle.model != getattr(default_bundle, "model", None)
+        ):
+            self._add_metric("chat_fallback_model_used")
+            if hasattr(recovery, "emit"):
+                recovery.emit(
+                    "model_fallback",
+                    original_model=getattr(default_bundle, "model", ""),
+                    fallback_model=fallback_bundle.model,
+                )
+            return fallback_bundle
+        return default_bundle
 
     # ------------------------------------------------------------------ #
     # 公开调用面
@@ -229,8 +283,14 @@ class RuntimeCore:
         provider_message_sink: Any = None,
     ) -> dict[str, Any]:
         self._add_metric("chat_json_calls")
+        bundle = self._effective_chat_bundle()
+        # 先确定实际路由，再进入压缩和推理，入口已断开时不启动摘要请求。
+        from .call_recovery import active_recovery
+        recovery = active_recovery()
+        if recovery is not None:
+            recovery.check_route(bundle)
         return self._run_json_call(
-            bundle=self.chat,
+            bundle=bundle,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             fallback=fallback,

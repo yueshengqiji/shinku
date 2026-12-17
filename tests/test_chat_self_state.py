@@ -20,6 +20,7 @@ from test_agent_conversation_loop import native_sdk
 from test_agent_delegation import remote, SECRET, SCOPE
 from test_agent_host_bindings import isolated, close_assembly
 from test_qq_independent_agent import turn
+from test_qq_query_continuation import perception_read, query_host
 from test_qq_tool_decision_boundary import Chat
 
 
@@ -69,7 +70,7 @@ def test_real_sdk_self_check_stays_local_even_with_angelos_connected(assembled, 
                 "arguments": json.dumps({"scope": "runtime"})}}]}, "tool_calls"
         assert index == 2
         # 模型候选不拥有状态事实；最终正文仍由原有读取回执绑定。
-        return {"role": "assistant", "content": json.dumps({"kind": "final", "text": "当前模型已读取。"})}, "stop"
+        return {"role": "assistant", "content": json.dumps({"kind": "final", "text": "当前模型已读取。", "required_state_fields": ["runtime.model"]})}, "stop"
     with native_sdk(respond) as (runtime, calls):
         runtime.chat = replace(runtime.chat, model="shinku-fixture-model")
         runtime.aux = runtime.chat
@@ -185,3 +186,55 @@ def test_chat_provider_failure_does_not_certify_cached_state(assembled):
     assert result.agent_status == "partial", result
     assert "不能确认完整答案" in result.final_text and "已确认当前模型" not in result.final_text
     assert not bridge.task_coordinator.list()
+
+
+@pytest.mark.parametrize(("connected", "selected", "fields", "outcome"), [
+    (True, "tools", ["tools.delegation_configured"], "completed"),
+    (False, "tools", ["tools.delegation_configured"], "completed"),
+    (True, "agent", ["tools.delegation_configured"], "partial"),
+    (True, "agent", None, "partial"),
+    (True, "agent", ["agent.max_rounds"], "partial"),
+    (True, "tools", ["tools.delegation_configured", "outside_snapshot"], "partial"),
+])
+def test_desktop_delegation_permission_question_binds_answer_to_needed_facts(
+        assembled, request, connected, selected, fields, outcome):
+    # 使用真实聊天装配、当前请求与本地委托测试宿主；模型只能建议需要哪些字段。
+    connection = None
+    if connected:
+        service, tool, executor, gateway, client, base = request.getfixturevalue("remote")
+        connection = DelegationConnection(client.endpoint, "shinku", SECRET, wait_seconds=5)
+    draft = {"kind": "final", "text": "必须授予全部操作权限。"}
+    if fields is not None:
+        draft["required_state_fields"] = fields
+    chat = Chat([{"kind": "tool", "tool_call": {"name": "read_self_state", "arguments": {"scope": selected}}}, draft])
+    bridge = assembled(chat, delegation=connection)
+    from fastapi.testclient import TestClient
+    from shinku.api import create_app
+    from shinku.config import load_settings
+    app = create_app(load_settings(), qq_agent_assembly=SimpleNamespace(bridge=bridge))
+    with TestClient(app) as client:
+        response = client.post("/api/pet/chat", json={"text": "是否需要再给你一些权限才能使用 Angelos？",
+                                                    "conversation_id": "state-fixture"})
+    assert response.status_code == 200
+    reply = response.json()
+    assert reply["agent_status"] == outcome, reply
+    assert len(chat.calls) == 2
+    spec = next(row["function"] for row in chat.calls[0]["native_tools"] if row["function"]["name"] == "read_self_state")
+    assert "delegation_configured" in spec["description"] and "agent 只含本地轮数" in spec["description"]
+    assert "required_state_fields" in str(chat.calls[1]["system_extra_blocks"])
+    assert "必须授予全部操作权限" not in reply["reply"]
+    if selected == "agent":
+        assert "未核对委托连接" in reply["reply"] and "max_rounds" in reply["reply"]
+    else:
+        assert ("委托连接已配置" if connected else "委托连接未配置") in reply["reply"]
+    assert not bridge.task_coordinator.list()
+    if connected:
+        assert not executor.calls and tool.calls == 0
+
+
+def test_partial_permission_discussion_does_not_start_foreground_continuation(query_host):
+    _, calls = perception_read(query_host)
+    result = query_host.bridge(turn("要不要给你权限，让你使用 Angelos？"))
+    assert result.agent_status == "partial" and not result.background_task_id
+    assert [call["scope"] for call in calls] == ["runtime"]
+    assert not query_host.execution.calls and not query_host.svc.coordinator.list()

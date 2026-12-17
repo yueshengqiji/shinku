@@ -167,19 +167,23 @@ class AgentMemoryService:
         return self.store.put(principal=self.requester, workspace=binding, key=task['task_id'],
             kind='task_experience', text=text, source=self._source(task, binding, kind='task_experience'))
 
-    def snapshot(self, context):
+    def snapshot(self, context, *, include_prior=True):
         task, binding, grant = self.current(context)
         # 显式禁止读取工具时，自动上下文也不能绕过；当前任务的原账本仍由原入口提供。
         if 'read_agent_memory' not in grant.allowed_tools or not grant.policy.accepts('read_agent_memory'):
             return {'status': 'not_authorized', 'grants_permissions': False}
-        continuity = self.continuity.recent(task)
-        prior = continuity['candidates']
-        continuity['candidates'] = [r for r in prior if not self.store.source_forgotten(
-            self.requester,binding,task['session'],r['task_id'])]
-        continuity['omitted_forgotten_sources'] = len(prior)-len(continuity['candidates'])
+        # 工作台按需读取历史；直接交付只组装当前任务，避免每个工具回合都扫描旧账本。
+        history = {}
+        if include_prior:
+            continuity = self.continuity.recent(task)
+            prior = continuity['candidates']
+            continuity['candidates'] = [r for r in prior if not self.store.source_forgotten(
+                self.requester,binding,task['session'],r['task_id'])]
+            continuity['omitted_forgotten_sources'] = len(prior)-len(continuity['candidates'])
+            history['continuity'] = continuity
         self.current(context,tool='read_agent_memory')  # IO期间取消/换工作区/撤权不能交出迟到内容。
         return {'status': 'available', 'current_task': task_memory(task, max_calls=4),
-            'continuity': continuity,
+            **history,
             'long_term': {'tool': 'read_agent_memory', 'scope': 'agent_principal_and_workspace',
                 'automatic_retrieval': False},
             'rule': '先核对原账本；候选和历史不确定时澄清对象，不因同名合并产品，不重放旧副作用。',

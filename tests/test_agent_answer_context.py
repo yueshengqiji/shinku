@@ -130,14 +130,15 @@ def test_real_workbench_context_is_local_and_current_observation_still_required(
     calls = []
     model_text = '优先解决合成项目的启动检查；现有文件工具可继续使用，暂时没有依据新增专用工具。'
     def answer(**kw):
+        from shinku.agent_runtime.reply_delivery import GUIDANCE as REPLY_DELIVERY_GUIDANCE
         calls.append(kw)
         data = decode(kw['user_prompt']) if kw['user_prompt'].startswith('[Host') else json.loads(kw['user_prompt'])
-        assert ANSWER_GUIDANCE in kw['system_prompt']
-        # 历史只走作用域绑定的独立通道；不再重复复制一份原始背景索引。
+        assert REPLY_DELIVERY_GUIDANCE in kw['system_prompt']
+        assert ANSWER_GUIDANCE not in kw['system_prompt']
+        # 独立能力查询只消费本轮工具观察；先前执行的成功回执不能代替这次自查。
         assert 'answer_context' not in data
         background = '\n'.join(row['content'] for row in kw['history_turns'])
-        assert '生成合成文件并核验' in background and 'demo_file:ok' in background
-        assert '"status": "completed"' in background
+        assert '生成合成文件并核验' in background and 'demo_file:ok' not in background
         assert 'OTHER_CONVERSATION' not in kw['user_prompt'] + background
         assert any(t['function']['name'] == 'read_self_state' for t in kw['native_tools'])
         if len(calls) == 1:
@@ -152,7 +153,12 @@ def test_real_workbench_context_is_local_and_current_observation_still_required(
         post(client, f'/conversations/{other}/messages', {'text': 'OTHER_CONVERSATION', 'request_key': 'other'})
         wait(client, other)
         post(client, f'/conversations/{cid}/messages', {'text': '生成合成文件并核验', 'request_key': 'first'})
-        prior = wait(client, cid)['turns'][0]
+        prior_view = wait(client, cid)['turns'][0]
+        prior = bench.store.read('conversation', cid)['turns'][0]
+        # API 的只读展示投影不是历史原件；仍逐字段核对其余原文并检查投影归属。
+        assert 'presentation' not in prior
+        assert prior_view['presentation']['task_id'] == prior['task_id']
+        assert {key: value for key, value in prior_view.items() if key != 'presentation'} == prior
         assert fixture_host.tool.calls == 1
         bench.host = ServiceHost(service)
         monkeypatch.setattr(service.executor.profile.runtime, 'call_chat_json', answer)

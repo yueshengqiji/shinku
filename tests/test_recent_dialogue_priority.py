@@ -1,4 +1,5 @@
 """Recent corrections survive archival retrieval without acquiring authority."""
+from dataclasses import replace
 import json
 
 import pytest
@@ -115,3 +116,82 @@ def test_group_reply_to_foreign_requester_is_not_a_protected_pair(tmp_path):
                      (reply.record_id.split(":", 1)[1],))
     view = projector.project(req("继续澄清", scope="group:g", allowed_scopes=("group:g",)))
     assert user.record_id not in {r["record_id"] for r in view.records if r["context_priority"] == "recent_dialogue"}
+
+
+def test_old_exchange_survives_three_recent_pairs_on_attribution_correction(tmp_path):
+    store, projector = engine(tmp_path, retrieval_strategy="model", source_limit=6)
+    question, original = pair(store, "exercise", "能给我一个灯塔校对练习吗？",
+                              "这是我给你出的灯塔练习：请校对以下三行。", age=4 * 86400)
+    for i in range(2):
+        pair(store, f"aside-{i}", f"第{i}段已改好了。", "好，等你读完。", age=230 - i * 40)
+    recent = pair(store, "dispute", "这是你当时给我的吗？", "我没有印象。")
+    request = req("灯塔校对练习是你给我出的", allowed_scopes=("private:owner", "private:master"))
+    view = projector.project(request)
+    visible = [row["record_id"] for row in view.records if row["text"]]
+    assert visible[:2] == [row.record_id for row in recent]
+    assert question.record_id in visible and original.record_id in visible
+    assert original.text in view.rendered
+    assert len(view.rendered) <= projector.policy.max_chars
+    assert view.diagnostics["candidate_reads"] <= projector.policy.candidate_limit
+
+    store.forget(scope=original.scope, record_id=original.record_id, query="", now=NOW)
+    assert original.text not in projector.project(request).rendered
+
+
+def test_short_reference_uses_recent_user_topic_and_tracks_its_version(tmp_path, monkeypatch):
+    store, projector = engine(tmp_path, retrieval_strategy="model", source_limit=6)
+    earlier = pair(store, "exercise", "请陪我练灯塔校对。", "给你一道灯塔校对题，圈出两处错误。", age=4*86400)
+    unrelated = pair(store, "echo", "我们看过灯塔。", "你说过各种有趣的题。", age=3*86400)
+    bridge = pair(store, "hint", "灯塔校对做完了。", "收到你的这份作业。", age=500)
+    for i in range(3):
+        pair(store, f"aside-{i}", f"第{i}段好了。", "知道了。", age=200-i*40)
+    request = req("这份作业是谁布置的", allowed_scopes=("private:owner", "private:master"))
+    view = projector.project(request)
+    ids = [row["record_id"] for row in view.records if row["text"]]
+    assert ids[2:4] == [r.record_id for r in earlier]
+    assert unrelated[1].record_id not in ids
+    assert {h[0] for h in view.source_dependencies} >= {r.record_id for r in (*bridge, *earlier)}
+    assert view.diagnostics["candidate_reads"] <= projector.policy.candidate_limit
+
+    switched = projector.project(replace(request, flow_reason="topic_changed"))
+    assert earlier[1].text not in switched.rendered
+    search = projector.archive.search
+    def delayed(lookup, deadline, *, limit):
+        if lookup.end_at == NOW - 1800 and lookup.allowed_scopes == (request.scope,):
+            raise TimeoutError("fixture")
+        return search(lookup, deadline, limit=limit)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(projector.archive, "search", delayed)
+        degraded = projector.project(request)
+    assert any(gap.get("stage") == "exchange_read" for gap in degraded.gaps)
+    assert earlier[1].text not in degraded.rendered and "知道了" in degraded.rendered
+    assert degraded.diagnostics["candidate_reads"] <= projector.policy.candidate_limit
+
+    store.forget(scope=bridge[0].scope, record_id=bridge[0].record_id, query="", now=NOW)
+    assert earlier[1].text not in projector.project(request).rendered
+
+
+@pytest.mark.parametrize("recipient,status,complete", [("other", "sent", True), ("owner", "failed", True),
+                                                       ("owner", "partial", False)])
+def test_incomplete_or_foreign_exchange_cannot_fill_original_reply(tmp_path, recipient, status, complete):
+    store, projector = engine(tmp_path, retrieval_strategy="model", source_limit=4, candidate_limit=12)
+    question = put(store, "old", "请布置灯塔校对。", age=5*86400)
+    reply = put(store, "old:assistant", "灯塔校对由我安排。", age=5*86400-1, sender="bot", role="assistant",
+                requester_id=recipient, delivery_status=status, delivery_message_ids=["receipt"],
+                delivery_content_complete=complete)
+    for i in range(3):
+        pair(store, f"chat-{i}", "我先歇歇。", "好。", age=110-i*25)
+    request = req("灯塔校对是谁布置的", allowed_scopes=(question.scope, "private:master"))
+    view = projector.project(request)
+    assert reply.text not in view.rendered
+    assert view.diagnostics["candidate_reads"] <= projector.policy.candidate_limit
+
+
+def test_equally_supported_exchanges_do_not_displace_recent_turns(tmp_path):
+    store, projector = engine(tmp_path, retrieval_strategy="model", source_limit=4)
+    for i in range(2):
+        pair(store, f"old-{i}", "来做灯塔校对。", "灯塔校对：挑出错字。", age=(4+i)*86400)
+    for i in range(3):
+        pair(store, f"chat-{i}", "等我歇歇。", "知道了。", age=200-i*40)
+    view = projector.project(req("灯塔校对是谁出的？", allowed_scopes=("private:owner", "private:master")))
+    assert "挑出错字" not in view.rendered

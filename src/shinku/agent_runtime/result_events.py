@@ -11,6 +11,8 @@ import json
 import re
 import uuid
 
+from shinku.agent.task_state import PINNED_TASK_SQL
+
 from .contracts import AgentScope, canonical_hash
 
 TERMINAL = frozenset({"completed", "partial", "failed", "blocked", "canceled", "unverified"})
@@ -239,7 +241,7 @@ class ResultEventStore:
         self._expire(db)
         # 送达事件终结不代表人工等待终结；等待任务及其来源必须保留到显式处置。
         pinned = ("SELECT task_id FROM agent_result_events WHERE status IN ('pending','processing','uncertain','failed') "
-                  "UNION SELECT task_id FROM agent_conversation_tasks WHERE json_extract(payload, '$.status') = 'waiting_user'")
+                  f"UNION SELECT task_id FROM agent_conversation_tasks WHERE {PINNED_TASK_SQL}")
         db.execute(f"DELETE FROM agent_conversation_tasks WHERE task_id NOT IN ({pinned}) AND (updated<? OR updated>?)",
             (now - self.store.ttl_seconds, now + 300))
         count = db.execute(f"SELECT count(*) FROM agent_conversation_tasks WHERE task_id IN ({pinned})").fetchone()[0]

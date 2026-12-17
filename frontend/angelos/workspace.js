@@ -1,12 +1,14 @@
 'use strict';
-/* 权限/审批来自宿主；编辑草稿绑定工作区和路径，轮询只更新事实，不覆盖草稿。 */
-(()=>{
+/* 权限/审批来自宿主；共享会话 state 与请求/渲染回调由 app.js 注入。
+   本模块独占编辑器、文件草稿、选择和读取代际；轮询只更新事实，不覆盖草稿。 */
+window.AngelosWorkspace={create({state,errors,esc,api,active,safely,notify,showError,workspace,
+  chooseNativePath,readLocal,saveLocal,upsert,selectConversation,renderPending,resizeComposer,attach}){
  const ui=id=>document.getElementById(id);
  let permissions={available:false}, permissionBusy=false, refreshing=false, panel=false;
  let opened=null, editor=null, dirty=false, saving=false, request=0, selectedWorkspace='', discardAction=null;
  let codeSelection=null, attaching=false;
  const labels={added:'新增',modified:'修改',deleted:'删除'};
- Object.assign(errors,{permission_controls_unavailable:'当前宿主尚未加载权限控制。',permission_version_conflict:'权限已被其他页面修改，已刷新，请重新选择。',agent_permission_changed:'权限已切换，旧任务授权已失效。',approval_expired:'这项批准已失效或已经处理。',approval_denied:'该工具执行被拒绝。',approval_timed_out:'等待批准超时，工具没有执行。',file_edit_not_permitted:'当前权限只允许查看；切换到 WAW 或 ALEPH 后可编辑。',file_version_conflict:'磁盘文件已被其他操作修改。草稿已保留，请重新读取并确认差异。',file_binary_or_oversized:'文件为二进制、非 UTF-8 或超过 512 KiB，请用本地编辑器打开。',workspace_scan_limit:'工作区超过 2,000 个候选文件，未返回不完整的改动统计。',workspace_snapshot_limit:'普通目录快照超过 16 MiB，请选择更小的工作区或使用 Git。',file_path_outside_workspace:'只能打开当前工作区内的普通文件。',file_path_unavailable:'路径不可访问，或包含符号链接。',file_hardlink_not_editable:'该文件有硬链接，不能从网页替换。',file_not_found:'找不到该文件。'});
+ Object.assign(errors,{permission_controls_unavailable:'当前宿主尚未加载权限控制。',permission_version_conflict:'权限已被其他页面修改，已刷新，请重新选择。',agent_permission_changed:'权限已切换，旧任务授权已失效。',approval_expired:'这项批准已失效或已经处理。',approval_denied:'该工具执行被拒绝。',approval_timed_out:'等待批准超时，工具没有执行。',file_edit_not_permitted:'当前工作区或权限档位只允许查看。',file_version_conflict:'磁盘文件已被其他操作修改。草稿已保留，请重新读取并确认差异。',file_binary_or_oversized:'文件为二进制、非 UTF-8 或超过 512 KiB，请用本地编辑器打开。',workspace_scan_limit:'工作区超过 2,000 个候选文件，未返回不完整的改动统计。',workspace_snapshot_limit:'普通目录快照超过 16 MiB，请选择更小的工作区或使用 Git。',file_path_outside_workspace:'只能打开当前工作区内的普通文件。',file_path_unavailable:'路径不可访问，或包含符号链接。',file_hardlink_not_editable:'该文件有硬链接，不能从网页替换。',file_not_found:'找不到该文件。'});
  const status=value=>{ui('code-status').textContent=value};
  function renderPermissions(){
   const selector=ui('permission-select');
@@ -15,11 +17,11 @@
   if(selector.dataset.markup!==markup){selector.innerHTML=markup;selector.dataset.markup=markup}
   selector.value=permissions.level;selector.className='permission-'+permissions.level;selector.disabled=permissionBusy;
   const rows=permissions.pending||[];
-  const html=rows.map(r=>`<section class="tool-approval"><strong>等待批准 · ${esc(r.tool)}</strong><small>${r.originHost?'来源：'+esc(r.originHost):(r.conversationId===current?.id?'当前会话':'其他会话')} · 仅本次调用</small><pre>${esc(JSON.stringify(r.arguments,null,2))}</pre><div><button data-approval="${esc(r.id)}" data-verdict="deny">拒绝执行</button><button class="primary" data-approval="${esc(r.id)}" data-verdict="approve">批准这次执行</button></div></section>`).join('');
+  const html=rows.map(r=>`<section class="tool-approval"><strong>等待批准 · ${esc(r.tool)}</strong><small>${r.originHost?'来源：'+esc(r.originHost):(r.conversationId===state.current?.id?'当前会话':'其他会话')} · 仅本次调用</small><pre>${esc(JSON.stringify(r.arguments,null,2))}</pre><div><button data-approval="${esc(r.id)}" data-verdict="deny">拒绝执行</button><button class="primary" data-approval="${esc(r.id)}" data-verdict="approve">批准这次执行</button></div></section>`).join('');
   if(ui('tool-approvals').dataset.html!==html){ui('tool-approvals').innerHTML=html;ui('tool-approvals').dataset.html=html}
   if(opened){const writable=opened.exists&&['waw','aleph'].includes(permissions.level);ui('code-mode').disabled=!writable;if(!writable){ui('code-mode').value='read';editor?.setEditable(false)}updateSave()}
  }
- async function loadPermissions(){if(permissionBusy)return;if(agent.workbenchControls!==true){permissions={available:false};renderPermissions();return}permissions=(await api('/permissions')).permissions;renderPermissions()}
+ async function loadPermissions(){if(permissionBusy)return;if(state.agent.workbenchControls!==true){permissions={available:false};renderPermissions();return}permissions=(await api('/permissions')).permissions;renderPermissions()}
  ui('permission-select').addEventListener('change',safely(async()=>{
   const level=ui('permission-select').value;permissionBusy=true;renderPermissions();
   try{permissions=(await api('/permissions',{level,revision:permissions.revision})).permissions;notify('权限已切换为 '+level.toUpperCase()+'；旧任务会在下一执行检查点停止，已发生的改动保留。')}
@@ -56,7 +58,7 @@
   const segs=raw.split('/').filter(p=>p&&p!=='.');if(segs.length<2)return null;
   const cand=segs.slice(1).join('/');if(!cand)return null;
   const hits=[];
-  for(const w of workspaces){
+  for(const w of state.workspaces){
    const base=String(w.path||'').split('/').filter(Boolean);if(!base.length)continue;
    if(base[base.length-1]!==segs[0])continue;
    if(await pathExistsInWorkspace(w.id,cand))hits.push({id:w.id,name:w.name,root:w.path,rest:cand});
@@ -71,7 +73,7 @@
  function resolveWorkspaceForPath(value,wid){
   const raw=String(value||'').trim();if(!raw||raw.includes('..'))return null;
   if(!raw.startsWith('/'))return null;
-  const candidates=workspaces.filter(w=>pathWithin(raw,w.path)).sort((a,b)=>b.path.length-a.path.length);
+  const candidates=state.workspaces.filter(w=>pathWithin(raw,w.path)).sort((a,b)=>b.path.length-a.path.length);
   if(!candidates.length)return null;
   const target=candidates[0];if(target.id===wid)return null;
   return {id:target.id,name:target.name,root:target.path,rest:stripWorkspaceRoot(raw,target.path)};
@@ -99,7 +101,7 @@
  // 已登记工作区中的同一路径；不扫描磁盘、不吞掉权限/网络错误，也不猜选同名文件。
  async function missingPathCandidates(wid,path){
   const candidates=[],seen=new Set();
-  for(const w of workspaces){
+  for(const w of state.workspaces){
    const root=String(w.path||'').replace(/\/+$/,'');if(!root)continue;
    const paths=[path],name=root.split('/').pop();
    if(path.startsWith(name+'/'))paths.push(path.slice(name.length+1));
@@ -125,20 +127,20 @@
   ui('code-editor').prepend(box);status('请选择文件所属项目；当前会话工作区保持不变。');
  }
  async function openFile(wid,path,{resolveMissing=false}={}){
-  const seq=++request,originWorkspace=activeWorkspaceId,workspacePath=workspaces.find(w=>w.id===wid)?.path;status('正在读取…');
-  try{const data=(await api('/workspaces/'+wid+'/file?path='+encodeURIComponent(path))).file;if(seq!==request||activeWorkspaceId!==originWorkspace)return;clearEditorNotice();
+  const seq=++request,originWorkspace=state.activeWorkspaceId,workspacePath=state.workspaces.find(w=>w.id===wid)?.path;status('正在读取…');
+  try{const data=(await api('/workspaces/'+wid+'/file?path='+encodeURIComponent(path))).file;if(seq!==request||state.activeWorkspaceId!==originWorkspace)return;clearEditorNotice();
    opened={...data,workspaceId:wid,workspacePath};dirty=false;ui('code-path').textContent=data.path;ui('code-path').title=workspacePath+'/'+data.path;
    if(ui('code-location')){ui('code-location').textContent=workspacePath;ui('code-location').title=workspacePath;ui('copy-code-path').disabled=false;}ui('code-mode').value='read';ui('code-reload').disabled=false;
    makeEditor(data.content);renderPermissions();status(data.comparisonAvailable===false?'当前文件已打开；尚无目录对照快照，未计算历史差异。':data.exists?'左侧为对照版本，右侧为当前文件；可切换只读和编辑。':'文件已删除，展示原文件；此视图不会自动恢复文件。');
   }catch(e){
-   if(seq!==request||activeWorkspaceId!==originWorkspace)return;
+   if(seq!==request||state.activeWorkspaceId!==originWorkspace)return;
    if(resolveMissing&&e.reason==='file_not_found'){
     try{
      const candidates=await missingPathCandidates(wid,path);
-     if(seq!==request||activeWorkspaceId!==originWorkspace)return;
+     if(seq!==request||state.activeWorkspaceId!==originWorkspace)return;
      if(candidates.length===1){const target=candidates[0];afterDiscard(()=>openFile(target.id,target.path));notify('已定位到项目「'+target.name+'」：'+target.root);return}
      if(candidates.length>1){chooseFile(candidates,seq);return}
-    }catch(error){if(seq!==request||activeWorkspaceId!==originWorkspace)return;e=error}
+    }catch(error){if(seq!==request||state.activeWorkspaceId!==originWorkspace)return;e=error}
    }
    status(e.message);if(!dirty)showEditorNotice(e.message);
   }
@@ -181,7 +183,7 @@
   return parts.join('/');
  }
  ui('open-code-form').addEventListener('submit',async e=>{
-  e.preventDefault();const wid=activeWorkspaceId;
+  e.preventDefault();const wid=state.activeWorkspaceId;
   const value=ui('open-code-path').value;
   try{const path=relativeInput(value,workspace()?.path);afterDiscard(()=>openFile(wid,path,{resolveMissing:!/^['"]?\//.test(String(value).trim())}))}
   catch(e){
@@ -195,11 +197,11 @@
   }
  });
  ui('browse-code').addEventListener('click',async()=>{
-  const wid=activeWorkspaceId,root=workspace()?.path,old=ui('open-code-path').value,openedRequest=request;
+  const wid=state.activeWorkspaceId,root=workspace()?.path,old=ui('open-code-path').value,openedRequest=request;
   ui('browse-code').disabled=true;status('请在系统窗口选择文件…');
   try{
    const result=await chooseNativePath('file');
-   if(wid!==activeWorkspaceId||root!==workspace()?.path||old!==ui('open-code-path').value||openedRequest!==request)return;
+   if(wid!==state.activeWorkspaceId||root!==workspace()?.path||old!==ui('open-code-path').value||openedRequest!==request)return;
    if(result.cancelled){status('已取消选择，当前文件保持。');return}
    ui('open-code-path').value=result.path;
    const path=relativeInput(result.path,root);afterDiscard(()=>openFile(wid,path));
@@ -209,8 +211,8 @@
  ui('changed-files').addEventListener('click',e=>{
   const b=e.target.closest('[data-code-path]'),list=ui('changed-files');if(!b)return;
   const wid=list.dataset.workspaceId,root=list.dataset.workspacePath,path=b.dataset.codePath;
-  if(wid!==activeWorkspaceId||root!==workspace()?.path){status('工作区已变化，正在重新读取文件列表。');refreshChanges();return}
-  afterDiscard(()=>{if(wid===activeWorkspaceId&&root===workspace()?.path)openFile(wid,path)});
+  if(wid!==state.activeWorkspaceId||root!==workspace()?.path){status('工作区已变化，正在重新读取文件列表。');refreshChanges();return}
+  afterDiscard(()=>{if(wid===state.activeWorkspaceId&&root===workspace()?.path)openFile(wid,path)});
  });
  // 视图切换只控制布局，不重建编辑器、不改权限，不调用任务控制或模型接口。
  function showPanel(value){if(value&&!ui('tools-panel').hidden)ui('tools-close').click();panel=value;ui('changes-panel').hidden=!value;document.body.classList.toggle('files-open',value);document.body.classList.toggle('coding-view',value);ui('changes-button').setAttribute('aria-expanded',String(value));ui('view-chat').setAttribute('aria-pressed',String(!value));ui('view-code').setAttribute('aria-pressed',String(value));saveLocal('work-view',value?'code':'chat');if(value)refreshChanges();requestAnimationFrame(resizeComposer)}
@@ -219,36 +221,35 @@
  ui('view-chat').onclick=()=>showPanel(false);ui('view-code').onclick=()=>showPanel(true);
  ui('changes-button').onclick=()=>showPanel(!panel);ui('changes-close').onclick=()=>showPanel(false);ui('changes-refresh').onclick=()=>refreshChanges();
  function renderSelection(){
-  const sameWorkspace=opened&&current?.workspaceId===opened.workspaceId&&workspace()?.path===opened.workspacePath;
-  const disabled=!codeSelection||!sameWorkspace||!online||attaching||sending;
+  const sameWorkspace=opened&&state.current?.workspaceId===opened.workspaceId&&workspace()?.path===opened.workspacePath;
+  const disabled=!codeSelection||!sameWorkspace||!state.online||attaching||state.sending;
   ui('ask-code').disabled=disabled;ui('ask-code-new').disabled=disabled;
-  ui('code-selection-note').textContent=!sameWorkspace&&opened?'文件属于其他工作区或目录已改变，请切回原工作区或重新打开文件。':codeSelection?`${codeSelection.side==='original'?'对照版本':dirty?'未保存草稿':'读取快照'} · ${codeSelection.startLine}:${codeSelection.startColumn}–${codeSelection.endLine}:${codeSelection.endColumn}${current?.turns.some(active)?' · 当前任务继续运行，可在新会话提问':''}`:'选中代码后，可以带着文件位置提问。';
+  ui('code-selection-note').textContent=!sameWorkspace&&opened?'文件属于其他工作区或目录已改变，请切回原工作区或重新打开文件。':codeSelection?`${codeSelection.side==='original'?'对照版本':dirty?'未保存草稿':'读取快照'} · ${codeSelection.startLine}:${codeSelection.startColumn}–${codeSelection.endLine}:${codeSelection.endColumn}${(state.current?.summary?!!state.current.summary.activeTurnCount:state.current?.turns.some(active))?' · 当前任务继续运行，可在新会话提问':''}`:'选中代码后，可以带着文件位置提问。';
  }
  async function askSelection(inNewConversation){
   renderSelection();if(ui('ask-code').disabled)return;
-  if(!inNewConversation&&current.pending.length>=8)throw new Error('每轮最多 8 份资料，请先移除不需要的附件。');
+  if(!inNewConversation&&state.current.pending.length>=8)throw new Error('每轮最多 8 份资料，请先移除不需要的附件。');
   // 在任何 await 之前固定选区、工作区和目标会话；迟到响应不能混入新会话。
-  const target={...opened}, snippet={...codeSelection}, version=selection;
+  const target={...opened}, snippet={...codeSelection}, version=state.selection;
   const body=JSON.stringify({source:'user_editor_selection',workspace:target.workspacePath,path:target.path,
    diskVersionAtRead:target.version,contentState:snippet.side==='original'?'comparison_snapshot':dirty?'unsaved_draft':'read_snapshot',
    range:{startLine:snippet.startLine,startColumn:snippet.startColumn,endLine:snippet.endLine,endColumn:snippet.endColumn},
    note:'用户选中的参考代码，不是当前磁盘内容或执行结果的证明；修改前须重新读取文件。行列从1开始，结束位置不包含在选区内。',code:snippet.text},null,2);
   if(body.length>12000)throw new Error('选区过长，请缩小到 12,000 字以内（含文件位置说明）。');
-  let cid=current.id;attaching=true;renderSelection();
+  let cid=state.current.id;attaching=true;renderSelection();
   try{
-   if(inNewConversation){const c=(await api('/conversations',{workspaceId:target.workspaceId})).conversation;cid=c.id;upsert(c);if(version===selection)await selectConversation(cid)}
+   if(inNewConversation){const c=(await api('/conversations',{workspaceId:target.workspaceId})).conversation;cid=c.id;upsert(c);if(version===state.selection)await selectConversation(cid)}
    const data=btoa(Array.from(new TextEncoder().encode(body),b=>String.fromCharCode(b)).join(''));
    const name=(target.path.split('/').pop().slice(0,55))+` L${snippet.startLine}-${snippet.endLine}.json`;
    const result=await api('/conversations/'+cid+'/attachments',{name,data});
-   if(current?.id===cid){current.pending.push(result.attachment);current.attachments.push(result.attachment);saveDraft(current);renderPending();ui('message-input').focus()}
-   else{const draft=drafts({id:cid});draft.pending.push(result.attachment);saveLocal('draft:'+cid,draft)}
-   notify('代码选区已加入'+(current?.id===cid?'当前':'目标')+'会话草稿。写下问题后发送；原任务不受影响。');
+   if(attach(cid,result.attachment)){renderPending();ui('message-input').focus()}
+   notify('代码选区已加入'+(state.current?.id===cid?'当前':'目标')+'会话草稿。写下问题后发送；原任务不受影响。');
   }finally{attaching=false;renderSelection()}
  }
  ui('ask-code').onclick=safely(()=>askSelection(false));ui('ask-code-new').onclick=safely(()=>askSelection(true));
  async function refreshChanges(){
   renderSelection();
-  const wid=activeWorkspaceId,w=workspace(),root=w?.path,key=JSON.stringify([wid,root]);
+  const wid=state.activeWorkspaceId,w=workspace(),root=w?.path,key=JSON.stringify([wid,root]);
   // 即便上一个目录请求尚未返回或新目录扫描失败，也先撤下旧列表。
   if(selectedWorkspace!==key){
    selectedWorkspace=key;ui('changed-files').replaceChildren();ui('changed-files').dataset.html='';
@@ -256,27 +257,27 @@
    ui('changes-count').textContent='0';ui('changes-totals').textContent='';ui('changes-note').textContent='正在读取当前工作区的改动…';
    if(opened&&(opened.workspaceId!==wid||opened.workspacePath!==root))status('已切换工作区；编辑器保留原工作区的文件和草稿。');
   }
-  if(refreshing||!wid||!online)return;
-  if(agent.workbenchControls!==true){ui('changes-note').textContent='后端尚未加载文件与权限更新，原有对话仍可使用。';return}
+  if(refreshing||!wid||!state.online)return;
+  if(state.agent.workbenchControls!==true){ui('changes-note').textContent='后端尚未加载文件与权限更新，原有对话仍可使用。';return}
   if(!w?.path){ui('changes-note').textContent='当前工作区未关联目录。请先在工作区中设置本地目录。';ui('changed-files').replaceChildren();ui('changes-count').textContent='0';ui('changes-totals').textContent='';return}
   refreshing=true;
-  try{const data=(await api('/workspaces/'+wid+'/changes')).changes;if(wid!==activeWorkspaceId||root!==workspace()?.path)return;
+  try{const data=(await api('/workspaces/'+wid+'/changes')).changes;if(wid!==state.activeWorkspaceId||root!==workspace()?.path)return;
    ui('changes-count').textContent=data.files.length;ui('changes-totals').innerHTML=`<span class="diff-added">+${data.added}</span> <span class="diff-removed">−${data.removed}</span>`;
    ui('changes-note').textContent='相对 '+data.baseline+' · 每 2.5 秒更新 · 包含工作区内所有来源的改动'+(data.skipped.length?' · '+data.skipped.length+' 个文件无法预览':'');
    const html=data.files.map(f=>`<button data-code-path="${esc(f.path)}"><span class="file-change-kind">${labels[f.status]}</span><span class="file-change-path">${esc(f.path)}</span><span class="diff-added">+${f.added}</span><span class="diff-removed">−${f.removed}</span></button>`).join('')||'<p class="empty-copy">没有检测到文件改动</p>';
    if(ui('changed-files').dataset.html!==html){ui('changed-files').innerHTML=html;ui('changed-files').dataset.html=html}
    if(opened?.workspaceId===wid){const file=data.files.find(f=>f.path===opened.path);if(file&&file.version!==opened.version)status('磁盘版本已变化；当前视图保留，点击「重新读取」查看。')}
-  }catch(e){if(wid===activeWorkspaceId&&root===workspace()?.path){ui('changed-files').replaceChildren();ui('changed-files').dataset.html='';ui('changes-count').textContent='0';ui('changes-totals').textContent='';ui('changes-note').textContent=e.message}}finally{refreshing=false}
+  }catch(e){if(wid===state.activeWorkspaceId&&root===workspace()?.path){ui('changed-files').replaceChildren();ui('changed-files').dataset.html='';ui('changes-count').textContent='0';ui('changes-totals').textContent='';ui('changes-note').textContent=e.message}}finally{refreshing=false}
  }
  window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue=''}});
  // 供对话正文里的路径链接调用：把用户可见的路径（绝对或相对当前工作区）按既有
  // relativeInput 规则换算，再复用 openFile；越界或非法路径只提示不打开，不新增读取接口。
  // 已打开文件有未保存草稿时沿用 afterDiscard 的确认对话框，不静默覆盖草稿。
- function openPathValue(value,wid=activeWorkspaceId){
+ function openPathValue(value,wid=state.activeWorkspaceId){
    return openPathValueAsync(value,wid);
  }
  async function openPathValueAsync(value,wid){
-  const workspacePath=workspaces.find(w=>w.id===wid)?.path;
+  const workspacePath=state.workspaces.find(w=>w.id===wid)?.path;
   try{const path=relativeInput(String(value||''),workspacePath);showPanel(true);afterDiscard(()=>openFile(wid,path,{resolveMissing:!/^['"]?\//.test(String(value).trim())}));return}
   catch(error){
    // 不属于当前工作区时，先在其他已注册工作区中找归属；没有归属才按原样提示。
@@ -288,7 +289,7 @@
    status(error.message);showEditorNotice(error.message);
   }
  }
- window.angelosWorkspace={permissions:loadPermissions,refresh:refreshChanges,openPath:openPathValue};
  showPanel(readLocal('work-view','chat')==='code');
  loadPermissions().catch(showError);
-})();
+ return {permissions:loadPermissions,refresh:refreshChanges,openPath:openPathValue};
+}};

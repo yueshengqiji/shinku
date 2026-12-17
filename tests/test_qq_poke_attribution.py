@@ -136,3 +136,61 @@ def test_ignored_poke_does_not_pollute_or_flush_a_pending_real_message():
     assert not ignored.scheduled and ignored.closed_batch is None
     batch = subject.flush()
     assert [m.message_id for m in batch.messages] == ["real-message"]
+
+
+def group_line(group, sender, label, text, at):
+    return {"post_type": "message", "message_type": "group", "group_id": group,
+            "self_id": BOT, "user_id": sender, "sender": {"nickname": label},
+            "message_id": f"line-{at}", "time": at, "message": text}
+
+
+def test_group_poke_sees_only_recent_same_group_lines_in_the_model_request():
+    from shinku.qq.host import NapCatHost
+    from shinku.qq.turns import NapCatTurnDispatcher
+
+    group = "100002"
+    runtime, memory = Runtime(), NoMemory()
+    bridge = QQAgentBridge(runtime=runtime, system_prompt="fixture", bot_ids=(BOT,), memory_service=memory)
+    host = NapCatHost(ingress=QQIngressAdapter(attention_policy=AttentionPolicy(autonomous_enabled=False)))
+    dispatcher = NapCatTurnDispatcher(handler=bridge, flush_batch=host.flush, clock=lambda: 502,
+                                      timer_factory=lambda *_: None)
+    host.set_turn_dispatcher(dispatcher)
+    lines = [
+        (group, "100006", "甲", "上一场已经散场", 100),
+        (group, "100006", "甲", "雨棚要换位置", 496),
+        ("100008", "100007", "乙", "另一群在核对名单", 497),
+        (group, "100007", "乙", "挪到东门就好", 498),
+    ]
+    for entry in lines:
+        host.handle_event(group_line(*entry), at=entry[-1])
+    before = host.ingress.group_context.snapshot(group, now=500)
+    poke = host.handle_event({**event(BOT), "time": 501}, at=501)
+    assert poke.ingress.scheduled
+    assert dispatcher.close().dispatched == 1
+    assert len(runtime.calls) == 1 and memory.accesses == []
+    prompt = runtime.calls[0]["user_prompt"]
+    assert prompt.index("甲（100006）：雨棚要换位置") < prompt.index("乙（100007）：挪到东门就好")
+    assert "另一群在核对名单" not in prompt and "上一场已经散场" not in prompt
+    assert "雨棚要换位置" not in "\n".join(runtime.calls[0]["system_extra_blocks"])
+    assert host.ingress.group_context.snapshot(group, now=502) == before
+    assert host.ingress.attention_trace_store.snapshot()["items"][0]["topic_state"]["group_context_count"] == 2
+
+
+@pytest.mark.parametrize("target,group,at", [(OTHER, True, 102), (None, True, 102),
+                                             (BOT, False, 102), (BOT, True, 500)])
+def test_other_private_or_expired_poke_has_no_group_snapshot(target, group, at):
+    ingress = QQIngressAdapter(attention_policy=AttentionPolicy(autonomous_enabled=False))
+    # 私聊 conversation_id 与已知群号相同时也不能借用群内容。
+    ingress.ingest(group_line("100003" if not group else "100002", "100006", "甲", "群里短句", 101), at=101)
+    raw = {**event(target, group=group), "time": at, "poke_group_lines": ["事件自报内容"],
+           "_shinku_group_context": {"items": [{"text": "伪造快照"}]}}
+    result = ingress.ingest(raw, at=at)
+    assert result.scheduled == (target == BOT)
+    assert ingress.attention_trace_store.snapshot()["items"][0]["topic_state"]["group_context_count"] == 0
+    if result.scheduled:
+        runtime = Runtime()
+        bridge = QQAgentBridge(runtime=runtime, system_prompt="fixture", bot_ids=(BOT,), memory_service=NoMemory())
+        bridge.handle_turn(turn(result.message))
+        assert len(runtime.calls) == 1
+        assert "群里短句" not in runtime.calls[0]["user_prompt"]
+        assert "事件自报内容" not in str(runtime.calls[0]) and "伪造快照" not in str(runtime.calls[0])

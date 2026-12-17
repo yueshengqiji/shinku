@@ -140,17 +140,41 @@ def test_preparation_failures_without_task_id_have_scoped_retrieval(records, tmp
     _, host, ctx, _, _ = records
     store = WorkbenchStore(tmp_path / 'workbench.sqlite3')
     c = store.conversation('default')
+    workspace = store.read('workspace', 'default')
     # 指向当前受控会话，只为合成记录建立ID，不给模型选择会话的入口。
     with store.transaction() as db:
         store.put(db, 'conversation', {**c, 'id': 'one', 'turns': [
-            {'id': 'bad-input', 'text': '合成原问题', 'stage': 'failed', 'error': 'contract_preparation_rejected',
+            {'id': 'elsewhere', 'text': '问答原题', 'stage': 'finished',
+             'workspace_snapshot': {**workspace, 'id': 'another'}},
+            {'id': 'prior', 'text': '问答原题', 'stage': 'finished', 'workspace_snapshot': workspace,
+             'supplements': [{'text': '更正条件'}],
+             'result': {'execution_report': {'text': '原答复' * 1300 + 'Header_Guard 末尾'}}},
+            {'id': 'current-input', 'task_id': 'current', 'text': '问答原题', 'stage': 'executing',
+             'workspace_snapshot': workspace},
+            {'id': 'bad-input', 'text': '合成原问题 问答原题', 'stage': 'failed', 'error': 'contract_preparation_rejected',
+             'workspace_snapshot': workspace,
              'preparation_failure': {'text': 'RAW_SYNTHETIC_DRAFT', 'detail': {'field_path': 'requirements'}}}]})
     host.bind_workbench(store)
     index = read(host, ctx, mode='inputs')['state_updates']
     assert json.loads(index['content'])[0]['id'] == 'bad-input'
+    for query in ('问答原题', '更正条件', 'header_guard'):
+        result = read(host, ctx, mode='inputs', query=query)['state_updates']
+        assert [item['id'] for item in json.loads(result['content'])] == ['prior']
+        assert host.task_records.agent_verify_result(receipt=result, context=ctx)['result_valid']
+    assert read(host, ctx, mode='inputs', query='RAW_SYNTHETIC_DRAFT')['state_updates']['total'] == 0
+    assert read(host, ctx, mode='inputs', query='  ')['status'] == 'error'
+    assert read(host, ctx, mode='list', query='原答复')['status'] == 'error'
     data = read(host, ctx, mode='input', turn_id='bad-input')['state_updates']
     assert 'RAW_SYNTHETIC_DRAFT' in data['content'] and 'requirements' in data['content']
     assert host.task_records.agent_verify_result(receipt=data, context=ctx)['result_valid']
+    pages, offset = [], 0
+    while offset is not None:
+        page = read(host, ctx, mode='input', turn_id='prior', offset=offset)['state_updates']
+        pages.append(page['content'])
+        offset = page['next_offset']
+    original = json.loads(''.join(pages))
+    assert len(pages) > 1 and original['assistant_reply'].endswith('末尾')
+    assert original['supplements'] == ['更正条件']
     assert read(host, ctx, mode='input', turn_id='foreign')['status'] == 'error'
 
 

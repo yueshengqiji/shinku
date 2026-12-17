@@ -143,8 +143,9 @@ def test_page_explains_recovery_failure_instead_of_unknown_operation():
     node=shutil.which('node')
     if not node:pytest.skip('Node.js unavailable')
     source=(Path(__file__).resolve().parents[1]/'frontend/angelos/app.js').read_text()
-    prefix=source[:source.index('let token=')]
-    renderer=re.search(r'const messageError=.*?;',source).group()
+    # E1 将会话状态移入工厂；只加载装配前的静态映射，仍执行页面真实错误渲染器。
+    prefix=source[:source.index('const store=window.AngelosSessionState.create')]
+    renderer=re.search(r'const messageError=code=>\{.*?^\};',source,re.S|re.M).group()
     code=prefix+'\n'+renderer+"\nprocess.stdout.write(JSON.stringify(['recovery_effect_unknown','recovery_process_identity_unavailable'].map(messageError)))"
     result=json.loads(subprocess.check_output([node,'-e',code],text=True))
     assert all('旧' in text and '操作未完成' not in text for text in result)

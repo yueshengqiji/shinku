@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 from shinku.agent.budget import TaskBudgetExceeded
 
+from .model_wait import ModelWait
 from .runtime_types import (
     ModelBundle,
     TransientLLMError,
@@ -77,6 +78,12 @@ def dispatch_completion(
     except Exception:
         pass
     attempt = 0
+    from .call_recovery import active_recovery
+    recovery = active_recovery()
+    if recovery is not None:
+        # 决策恢复统一拥有退避；此处仍走原SDK计量，不能再嵌套一轮网络重试。
+        return deps.attempt_completion(bundle=bundle, payload=payload, attempt=1,
+            attempt_budget=recovery.attempt_budget)
     attempt_budget = attempt_budget if attempt_budget is not None else {"remaining": deps.runtime_policy().http_attempts}
     while True:
         attempt += 1
@@ -112,7 +119,16 @@ def attempt_completion(
 ) -> Any:
     from shinku.agent.budget import metered_completion
     attempt_budget = attempt_budget if attempt_budget is not None else {"remaining": deps.runtime_policy().http_attempts}
+    from .call_recovery import active_recovery
+    recovery = active_recovery()
+
+    def record_compatibility_retry():
+        if recovery is not None:
+            recovery.failures.append(dict(attempt=recovery.used, model=recovery.model, reason="cache_hint_rejected"))
+
     def send(request_payload):
+        if recovery is not None:
+            recovery.before_send()
         remaining = _remaining()
         if attempt_budget["remaining"] <= 0:
             raise RuntimeError("llm_transport_attempt_limit")
@@ -120,8 +136,6 @@ def attempt_completion(
             configured = request_payload.get("timeout")
             timeout = min(remaining, configured) if isinstance(configured, (float, int)) else remaining
             request_payload = {**request_payload, "timeout": timeout}
-        attempt_budget["remaining"] -= 1
-        deps.add_metric("llm_http_attempt")
         # 预算拒绝的请求尚未派发；计费观察只包住实际 SDK create，并覆盖每次重试。
         from contextlib import nullcontext
 
@@ -134,8 +148,17 @@ def attempt_completion(
         stage = current_output_budget()
         unlimited = compaction_enabled() or (stage is not None and stage.max_tokens is None)
         guard = output_reservation(model_limits(bundle)['max_output_tokens']) if unlimited else nullcontext()
+        def create(**kw):
+            attempt_budget["remaining"] -= 1
+            deps.add_metric("llm_http_attempt")
+            if recovery is not None:
+                recovery.model = kw.get("model", bundle.model)
+                if recovery.used > 1:
+                    recovery.emit("requesting")
+            return observed_completion(bundle.client.chat.completions.create, kw)
+
         with guard:
-            return metered_completion(lambda **kw: observed_completion(bundle.client.chat.completions.create, kw), request_payload)
+            return metered_completion(create, request_payload)
     try:
         result = send(payload)
         try:
@@ -147,7 +170,8 @@ def attempt_completion(
         return result
     except TypeError:
         stripped = deps.strip_cache_hints(payload)
-        if stripped != payload:
+        if stripped != payload and attempt_budget["remaining"] > 0:
+            record_compatibility_retry()
             result = send(stripped)
             try:
                 from shinku.llm.circuit_breaker import get_llm_circuit_breaker
@@ -157,10 +181,11 @@ def attempt_completion(
                 pass
             return result
         raise
-    except TaskBudgetExceeded:
+    except (TaskBudgetExceeded, ModelWait):
         raise
     except Exception as exc:
-        if attempt < deps.runtime_policy().http_attempts and is_retryable_llm_error(exc):
+        from .call_recovery import active_recovery
+        if active_recovery() is None and attempt < deps.runtime_policy().http_attempts and is_retryable_llm_error(exc):
             # 瞬时错误：记明细但不记熔断失败，交给上层重试循环。
             deps.note_error(exc, phase=f"http_retry_{attempt}")
             try:
@@ -195,7 +220,8 @@ def attempt_completion(
             pass
         if deps.retry_without_cache_hints(exc):
             stripped = deps.strip_cache_hints(payload)
-            if stripped != payload:
+            if stripped != payload and attempt_budget["remaining"] > 0:
+                record_compatibility_retry()
                 return send(stripped)
         raise
 

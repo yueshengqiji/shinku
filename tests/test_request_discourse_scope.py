@@ -162,3 +162,39 @@ def test_discussion_followed_by_operation_uses_original_contract_and_permission_
         else:
             assert view['status'] != 'completed', result
             assert tool.calls == 0 and not tool.path.exists()
+
+
+def test_technical_note_and_document_share_is_not_an_action_request():
+    note = (
+        "# Synthetic command runner notes\n"
+        "## Root cause\n"
+        "1. A sample runner previously used a single shell adapter.\n"
+        "2. 导致模型在此之后只能使用 private_shell 来实现修改文件的效果...\n"
+        "这份记录描述示例执行器的技术背景。"
+    )
+    assert not Verifier.request_requires_action(note)
+    verdict = Verifier().evaluate(state_for(note), "原来是这样，优化之后应该就顺畅了。", outcome="completed")
+    assert verdict.accepted and verdict.status == "completed", verdict
+
+
+@pytest.mark.parametrize("text", [
+    "导致模型在此之后只能使用 private_shell 来实现修改文件的效果",
+    "这个模块是用来修改配置的功能",
+    "测试表明修改文件的效果很好",
+    "系统会自动更新缓存，不需要手动处理",
+    "如果修改端口可能会引起冲突",
+])
+def test_clause_non_imperative_expressions_are_not_actions(text):
+    assert not Verifier.request_requires_action(text)
+    verdict = Verifier().evaluate(state_for(text), "明白你的意思了，我们继续观察。", outcome="completed")
+    assert verdict.accepted and verdict.status == "completed", verdict
+
+
+def test_technical_note_with_explicit_trailing_request_retains_action_requirement():
+    note_with_instruction = (
+        "# Bug Analysis\n"
+        "分析了上述原因后，请帮我修改 config.json"
+    )
+    assert Verifier.request_requires_action(note_with_instruction)
+    verdict = Verifier().evaluate(state_for(note_with_instruction), "已了解。", outcome="completed")
+    assert not verdict.accepted, verdict

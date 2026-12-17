@@ -20,7 +20,7 @@ def begin_turn(q: MemoryTurnQuery, deps: MemoryServiceQueriesDependencies) -> Me
     deps.store().expire(now=q.now)
     q.scope = deps.scope_for(q.conversation_id, q.conversation_type)
     q.effective_meta = dict(q.message_meta or {})
-    if (not (deps.policy().projection.enabled and deps.policy().projection.retrieval_strategy == "model")
+    if (not deps.policy().projection.model_retrieval
             and is_self_group_recall(q.user_message, aliases=deps.character.aliases)):
         requester = str(q.effective_meta.get("sender_id") or (q.conversation_id if not q.scope.startswith("group:") else ""))
         result = deps.inspect_self_group_activity(conversation_id=q.conversation_id,
@@ -57,8 +57,7 @@ def route_turn(q: MemoryTurnQuery, deps: MemoryServiceQueriesDependencies) -> Me
             "topic_batch_id": latest.metadata.get("topic_batch_id", ""),
             **latest.metadata,
         }
-    model_retrieval = (deps.policy().projection.enabled
-                       and deps.policy().projection.retrieval_strategy == "model")
+    model_retrieval = deps.policy().projection.model_retrieval
     if model_retrieval:
         # The main conversation already sees the complete current turn and
         # adjacent dialogue. Its scoped read tool carries any semantic query.

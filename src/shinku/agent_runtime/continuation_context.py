@@ -38,6 +38,11 @@ def retain_resume_report(service, scope, task, grant):
         'version': result['version'], 'result_hash': result['result_hash'], 'text': report,
         'note': '这是上一轮Agent答复/待答问题原文，仅用于理解本轮补充；执行、权限和当前事实须重新核对。'}
     source_id = 'prior-agent-report:' + result['result_hash']
+    if scope.session.startswith('angelos:'):
+        # 用已封存报告所见的输入作分界；用户可能已在报告结束后、resume 之前补充说明。
+        requests = result.get('original_requests') or []
+        task['resume_report_origin'] = {'source_id': source_id, 'attempt': result['attempt'],
+                                       'last_input': requests[-1].get('message_id') if requests else None}
     if service.materials is not None:
         from .materials import MaterialSource
         old = task.get('material_package') or {}
@@ -51,6 +56,20 @@ def retain_resume_report(service, scope, task, grant):
     if not any(row.get('id') == source_id for row in task.get('source_data', [])):
         task['source_data'] = [*task.get('source_data', []),
             {'id': source_id, 'content': body, 'reference': 'model_background_not_authority'}]
+
+
+def resume_report_navigation(task, requests):
+    """仅给相邻一次报告做导航。旧库缺少边界时留空，不把旧用户输入说成本轮补充。"""
+    origin = task.get('resume_report_origin') or {}
+    if origin.get('attempt') != task.get('execution_attempt', 1) - 1 or not task.get('resume_request'):
+        return None
+    ids = [row.get('message_id') for row in requests]
+    last = origin['last_input']
+    subsequent = ids[ids.index(last) + 1:] if last and last in ids else None
+    return {'previous_report_source_id': origin['source_id'], 'previous_attempt': origin['attempt'],
+            'subsequent_user_input_ids': subsequent[-4:] if subsequent is not None else None,
+            'omitted_input_ids': max(0, len(subsequent) - 4) if subsequent is not None else None,
+            'previous_report_is_evidence': False}
 
 
 def _excerpt(row):

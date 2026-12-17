@@ -133,6 +133,11 @@ def test_real_query_worker_preserves_first_partial_and_uses_the_second_review_on
     host = query_host
     host.bridge.foreground_query_policy = replace(host.bridge.foreground_query_policy, enabled=enabled)
     host.chat.replies[-1]['task_outcome'] = 'completed'
+    if not enabled:
+        from shinku.result_expression import ExpressionArchive, ExpressionProfile, ExpressionService
+        from test_result_expression import Model
+        expression = Model()
+        host.bridge.result_expression = ExpressionService(ExpressionArchive(host.bridge.task_store), ExpressionProfile(expression))
     original = host.chat.call_chat_json
     def chat(**options):
         result = original(**options)
@@ -156,6 +161,7 @@ def test_real_query_worker_preserves_first_partial_and_uses_the_second_review_on
         assert [r['url'] for r in host.reader.calls] == [URL_A, URL_B]
         assert len([r for r in task['tool_calls'] if r.get('phase') == 'foreground']) == 2
     else:
+        assert reply.final_text == PARTIAL and not expression.calls
         assert reply.agent_status == 'partial' and not reply.background_task_id
         assert not host.execution.calls and not host.svc.coordinator.list()
         assert [r['url'] for r in host.reader.calls] == [URL_A]

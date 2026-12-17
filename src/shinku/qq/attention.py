@@ -51,14 +51,19 @@ class AttentionSignals:
     recent_bot_exchange: bool = False
     possible_bot_followup: bool = False
     participating_followup: bool = False
+    evaluation_cooldown: bool = False
 
 
 class AutonomousAttentionTracker:
-    """Bounded per-group state. Cooldown starts only after a successful send."""
+    """有界群状态；发送退让与实际模型评估退避分别计时，不将沉默当成已发送。"""
 
-    def __init__(self, *, followup_seconds: float = 120.0, cooldown_seconds: float = 90.0) -> None:
+    def __init__(self, *, followup_seconds: float = 120.0, cooldown_seconds: float = 90.0,
+                 evaluation_seconds: float = 45.0, evaluation_max_seconds: float = 180.0) -> None:
         self.followup_seconds = max(0.0, float(followup_seconds))
         self.cooldown_seconds = max(0.0, float(cooldown_seconds))
+        self.evaluation_seconds = max(0.0, min(3600.0, float(evaluation_seconds)))
+        self.evaluation_max_seconds = max(self.evaluation_seconds,
+            min(3600.0, float(evaluation_max_seconds)))
         self._groups: dict[str, dict[str, Any]] = {}
 
     def signals(self, message: IncomingMessage, *, now: float) -> AttentionSignals:
@@ -80,6 +85,7 @@ class AutonomousAttentionTracker:
             if 0 <= now - float(sent_at) <= 600.0
         }
         return AttentionSignals(
+            evaluation_cooldown=now < float(state.get("evaluation_until", 0)),
             # 参与状态仅来自桥接宿主的“承接审查通过 + 完整送达”，不是明确受话/执行授权。
             participating_followup=(
                 0 <= now - float(state.get("participants", {}).get(message.sender_id, float("-inf"))) <= self.followup_seconds
@@ -111,6 +117,8 @@ class AutonomousAttentionTracker:
             state["directed_at"] = float(now)
             state["directed_sender"] = message.sender_id
             state["unanswered"] = 0
+            # 明确互动使旧评估回执失效；旧后台回合结束不能重新冻结这段对话。
+            state.update(evaluation_until=0.0, evaluation_key="", evaluation_streak=0)
         if decision.should_schedule and decision.reason == "possible_bot_followup":
             # 只有真正获准进入生成的候选才消耗机会；预算拒绝不会提前吃掉窗口。
             if state.get("autonomous_followup_at") is None:
@@ -164,6 +172,27 @@ class AutonomousAttentionTracker:
         participants[recipient_id] = float(now)
         state["participants"] = dict(sorted(participants.items(), key=lambda item: item[1])[-8:])
         state["unanswered"] = 0
+        state.update(evaluation_until=0.0, evaluation_key="", evaluation_streak=0)
+
+    def note_evaluation(self, conversation_id: str, phase: str, *, trace_id: str,
+                        now: float, requests: int = 0, sent: bool = False) -> str:
+        """入站锁内消费真实评估回执；排队时再次占位，防止积压候选绕过沉默退避。
+
+        只保存本群时间、次数和回合标识，不保存原文或推断语义话题。明确受话和已确认
+        连续互动由既有优先路径唤醒；普通新话题最多等待有界退避，不额外调用分类模型。
+        """
+        state = self._groups.setdefault(conversation_id, {})
+        if phase == "started":
+            if now < float(state.get("evaluation_until", 0)):
+                return "autonomous_evaluation_cooldown"
+            state.update(evaluation_key=trace_id, evaluation_until=now + self.evaluation_seconds,
+                         last_at=now)
+        elif phase == "finished" and state.get("evaluation_key") == trace_id:
+            streak = 0 if sent else min(3, int(state.get("evaluation_streak", 0)) + int(requests > 0))
+            delay = min(self.evaluation_max_seconds, self.evaluation_seconds * 2 ** max(0, streak - 1))
+            state.update(evaluation_streak=streak, evaluation_until=now if sent or requests == 0 else now + delay,
+                         evaluation_key="", last_at=now)
+        return ""
 
 
 @dataclass(frozen=True)
@@ -275,6 +304,10 @@ class AttentionPolicy:
             if candidate.should_schedule:
                 return self._admit_candidate(message, candidate, now=float(now if now is not None else message.timestamp or 0.0))
             return candidate
+        if local.evaluation_cooldown and not any((local.recent_directed_turn,
+                local.recent_bot_exchange, local.reply_to_delivered_message,
+                local.participating_followup, local.possible_bot_followup)):
+            return AttentionDecision(False, False, 0, "autonomous_evaluation_cooldown")
         base = max(0.0, min(1.0, float(self.autonomous_probability)))
         if base <= 0.0:
             return AttentionDecision(False, False, 0, "autonomous_probability_miss")
@@ -359,6 +392,8 @@ class AttentionPolicy:
                 signals=("possible_bot_followup",), features=features, classifier_score=score)
         if signals.autonomous_cooldown:
             return AttentionDecision(False, False, 0, "autonomous_cooldown", features=features, classifier_score=score)
+        if signals.evaluation_cooldown:
+            return AttentionDecision(False, False, 0, "autonomous_evaluation_cooldown", features=features, classifier_score=score)
         if score is not None and self.classifier_mode == "active":
             if score >= 0.80:
                 return AttentionDecision(True, False, 25, "classifier_candidate", features=features, classifier_score=score)

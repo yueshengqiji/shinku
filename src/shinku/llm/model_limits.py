@@ -3,6 +3,7 @@
 容量不是权限。未知模型返回0，不按名字给任意兼容代理编造上下文窗口。
 DeepSeek基线：https://api-docs.deepseek.com/zh-cn/quick_start/pricing/（2026-10-19）。
 """
+from .runtime_types import client_protocol
 from urllib.parse import urlsplit
 from .context_budget import ContextBudgetPolicy
 
@@ -12,7 +13,7 @@ def model_limits(bundle):
     window = policy.context_window(bundle.model)
     client = bundle.client
     host = urlsplit(str(getattr(client, 'base_url', ''))).hostname or ''
-    protocol = getattr(client, '_shinku_protocol', getattr(client, 'protocol', ''))
+    protocol = client_protocol(client)
     official = protocol == 'openai' and host == 'api.deepseek.com'
     known = official and bundle.model in {'deepseek-flash', 'deepseek-v4-pro'}
     meta = getattr(client, '_shinku_model_limits', {})

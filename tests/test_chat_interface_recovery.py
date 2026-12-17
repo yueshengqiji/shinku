@@ -192,5 +192,6 @@ def test_failed_ambient_recovery_does_not_publish_a_local_error_template(host):
     assert (result.agent_status, result.reason, result.delivery_status) == (
         "failed", "chat_generation_failed", "suppressed")
     assert not result.sent and not result.final_text and not sent
-    assert len(runtime.chat.client.payloads) == 2
+    # 可选自主插话的主调用额度只有一次；格式补答不能重置它或产生错误模板外发。
+    assert len(runtime.chat.client.payloads) == 1
     assert_no_execution(service, tool, execution)

@@ -19,6 +19,11 @@ from pathlib import Path
 from typing import Any
 
 
+# 只有仍需显式唤醒的任务跨越历史 TTL。来源授权的到期时间独立核验。
+MODEL_WAIT_SQL = "(json_extract(payload, '$.status') = 'waiting_background' AND json_type(payload, '$.progress.model_wait') IS 'object')"
+PINNED_TASK_SQL = f"(json_extract(payload, '$.status') = 'waiting_user' OR {MODEL_WAIT_SQL})"
+
+
 class TaskContractError(ValueError):
     def __init__(self, code: str, *, field_path: str = "", phase: str = "validation"):
         super().__init__(code)
@@ -260,13 +265,58 @@ class AgentTaskStore:
             if self._db is not None:
                 self._db.close()
 
+    @contextmanager
+    def reading(self):
+        """针对已初始化账本的只读快照；不申请写锁、不创建库或执行历史清理。
+
+        文件库由SQLite的mode=ro约束。内存库沿用同一锁与连接，嵌套时不结束外层事务。
+        生命周期仍由save/get及显式维护入口负责，读取过滤不能依赖清理先删除旧行。
+        """
+        with self._lock:
+            if self._closed:
+                raise RuntimeError('task_store_closed')
+            db = sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True, timeout=10) if self.path else self._db
+            opened = not db.in_transaction
+            try:
+                if opened:
+                    db.execute('BEGIN')
+                yield db
+            finally:
+                if opened and db.in_transaction:
+                    db.rollback()
+                if self.path:
+                    db.close()
+
+    def read_current(self, task_id: str, *, requester: str, session: str, now: float | None = None):
+        """按任务与双重作用域读取当前原件；过期过滤及人工等待/未结算保留不靠写操作。
+
+        材料校验每次仍取得最新原件，不跨校验缓存权限、取消或revision。容量淘汰继续在
+        原写入/维护入口执行；一次只读读取不因清理其他任务而争抢全局写锁。
+        """
+        current_time = self.clock() if now is None else float(now)
+        with self.reading() as db:
+            row = db.execute('SELECT updated,payload FROM agent_conversation_tasks WHERE task_id=? AND requester=? AND session=?',
+                             (task_id, requester, session)).fetchone()
+            if row is None:
+                return None
+            task = json.loads(row[1])
+            parked = task.get('status') == 'waiting_background' and isinstance(task.get('progress', {}).get('model_wait'), dict)
+            if task.get('status') == 'waiting_user' or parked or current_time - self.ttl_seconds <= row[0] <= current_time + 300:
+                return task
+            # 与ResultEventStore保留条件一致；只核对这一项，避免扫描全部任务JSON。
+            if self.result_events is not None and db.execute(
+                    "SELECT 1 FROM agent_result_events WHERE task_id=? AND status IN ('pending','processing','failed','uncertain') LIMIT 1",
+                    (task_id,)).fetchone():
+                return task
+            return None
+
     def _prune(self, db, now: float) -> None:
         if self.result_events is not None:
             self.result_events.prune_tasks_in_transaction(db, now)
             db.execute("DELETE FROM agent_task_work_revisions WHERE task_id NOT IN (SELECT task_id FROM agent_conversation_tasks)")
             return
         # 人工等待不计入历史淘汰；由显式取消/完成解除保留，不能让迟到回答丢失任务。
-        pinned = "json_extract(payload, '$.status') = 'waiting_user'"
+        pinned = PINNED_TASK_SQL
         db.execute(f"DELETE FROM agent_conversation_tasks WHERE NOT ({pinned}) AND (updated < ? OR updated > ?)",
                          (now - self.ttl_seconds, now + 300))
         db.execute(f"""DELETE FROM agent_conversation_tasks WHERE task_id IN
@@ -329,6 +379,13 @@ class AgentTaskStore:
             previous = json.loads(existing[2]) if existing else None
             if previous is not None and safe.get("revision") != previous.get("revision"):
                 raise TaskContractError("task_state_conflict")
+            # 模式没有第二本账；首次 legacy 选择必须和显式接续 attempt 同写。
+            # 在原 CAS 内验证，旧 worker/并发恢复不能改写或删除已固定语义。
+            from shinku.agent_runtime.execution_modes import ExecutionModeError, validate_mode_transition
+            try:
+                validate_mode_transition(previous, safe)
+            except ExecutionModeError as exc:
+                raise TaskContractError(str(exc), field_path='execution_mode') from exc
             if previous is not None:
                 old_requests = previous.get("requests", [])
                 if safe.get("requests", [])[:len(old_requests)] != old_requests:
@@ -388,7 +445,7 @@ class AgentTaskStore:
         from .work_state import read
         with self._transaction() as db:
             now = self.clock()
-            row = db.execute("SELECT payload FROM agent_conversation_tasks WHERE task_id=? AND requester=? AND session=? AND updated>=? AND updated<=?",
+            row = db.execute(f"SELECT payload FROM agent_conversation_tasks WHERE task_id=? AND requester=? AND session=? AND ((updated>=? AND updated<=?) OR {MODEL_WAIT_SQL})",
                 (task_id, requester, session, now - self.ttl_seconds, now + 300)).fetchone()
             return read(db, json.loads(row[0]), revision) if row else None
 
@@ -402,7 +459,8 @@ class AgentTaskStore:
         if type(offset) is not int or not 0 <= offset <= 2048 or type(limit) is not int or not 1 <= limit <= 20:
             raise ValueError("task_record_page_invalid")
         now = self.clock()
-        where = "requester=? AND session=? AND updated>=? AND updated<=? AND task_id!=?"
+        where = ("requester=? AND session=? AND ((updated>=? AND updated<=?) OR "
+                 f"{MODEL_WAIT_SQL}) AND task_id!=?")
         params = [requester, session, now - self.ttl_seconds, now + 300, exclude]
         if task_id:
             where += " AND task_id=?"

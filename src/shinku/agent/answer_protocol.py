@@ -175,6 +175,18 @@ def local_failure_report(state, handlers, reason):
         from shinku.llm.provider_failure import failure_explanation
         cause = failure_explanation(state.progress.get('conversation_call_failure'),
                                     'call_timeout' if reason.endswith('call_timeout') else 'call_failed').rstrip('。')
+    elif reason.startswith('local_analysis_planner_error:'):
+        sub = reason.split(':', 1)[1]
+        pf = state.progress.get('planner_failure', {}) if isinstance(state.progress, dict) else {}
+        diag = pf.get('call_failure') or pf.get('diagnostic')
+        from shinku.llm.provider_failure import failure_explanation
+        sub_cause = failure_explanation(diag).rstrip('。') if isinstance(diag, dict) else ''
+        if sub == 'context_summary_failed':
+            cause = '规划调用中上下文摘要失败' + (f'（底层原因：{sub_cause}）' if sub_cause else '')
+        elif sub == 'native_tool_receipt_missing':
+            cause = '规划调用缺少工具执行回执记录'
+        elif sub:
+            cause = f'规划调用发生异常（{sub}）' + (f'（底层原因：{sub_cause}）' if sub_cause else '')
     text = ('任务未通过完成核验：' if terminal_rejection else '本地分析未完成：') + cause + '，不能确认任务成功。错误码：' + reason + '。'
     if terminal_rejection:
         detail = rejection

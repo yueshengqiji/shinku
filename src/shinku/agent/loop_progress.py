@@ -30,9 +30,14 @@ def note_loop_execution(
         run.state.history_answer.observe(envelope, handler)
     _note_source_discovery(run, invocation, envelope, deps)
     receipt = (envelope.data or {}).get("state_updates", {})
+    neutral = ''
+    if direct and getattr(run.state.native_tool_history, 'decision_observed', False):
+        from shinku.angelos.stall import neutral_observation
+        neutral = neutral_observation(run.state, invocation, envelope)
     event = run.progress_ledger.observe(invocation, envelope, progress_class=deps.progress_class(invocation),
+        navigation_only=getattr(handler, "agent_tool_discovery", False) is True,
         candidate_only=not direct and bool(getattr(handler, "agent_research_candidate_field", "")),
-        execution_event=execution_event(handler, receipt, run.context))
+        execution_event=execution_event(handler, receipt, run.context), neutral_reason=neutral)
     if event.get("stage") == "candidate_discovery":
         event["new_candidates"] = bool(set(run.state.research.candidates) - prior_candidates)
     run.state.progress = {**run.state.progress, "stalled": run.progress_ledger.stalled, "last_event": event,
@@ -41,16 +46,62 @@ def note_loop_execution(
                       "source_discovery_limit": deps.max_source_discovery_calls()}
     run.state.consecutive_observation_calls = run.progress_ledger.stalled
     if event.get("progress"):
+        run.state.progress.pop("stall_notice", None)
         run.rejected_finals = 0
         if run.saved:
             run.saved.rejected_finals = 0
-    if event["obstacle"]:
+    history = run.state.native_tool_history
+    shell_event = event.get('execution_event') if direct and invocation.name == 'private_shell' else None
+    if shell_event and getattr(history, 'decision_observed', False):
+        from shinku.angelos.stall import remember_command_result
+        remember_command_result(history, run.state.tool_calls[-1], receipt, shell_event)
+    if shell_event == 'execution_error':
+        # 子进程断言可包含 permission 等字样。用实际退出码反馈，避免误导为宿主拒权。
+        run.state.transcript.append({"role": "system", "content":
+            f"命令回执 {invocation.id} 的退出码为 {receipt['execution_session'].get('returncode')}，请依据该次输出定位。"})
+    elif event["obstacle"]:
         run.state.transcript.append({"role": "system", "content":
             f"宿主诊断分类：{event['obstacle']}。依据实际错误选择替代方案；分类不是授权，修复环境不等于目标站可用。"})
     _note_signature_result(run, invocation, envelope, event, deps)
     from .investigation import note_investigation
-    note_investigation(run.state, invocation, event)
+    note_investigation(run.state, invocation, event, executed=envelope.executed is True)
     deps.observe_state(run.state, "running")
+    _compact_transcript(run.state)
+
+
+def _compact_transcript(state) -> None:
+    """transcript 超过软上限时压缩旧 tool 条目为摘要，控制每轮 prompt 体积。
+
+    保留最近 24 条不动；更早的 role=tool 条目压缩为头 100 + 尾 50 字符摘要。
+    user/assistant/system 条目原样保留，不丢失决策上下文。
+    """
+    TRANSCRIPT_SOFT_LIMIT = 24
+    transcript = getattr(state, "transcript", None)
+    if not isinstance(transcript, list) or len(transcript) <= TRANSCRIPT_SOFT_LIMIT:
+        return
+    cutoff = len(transcript) - TRANSCRIPT_SOFT_LIMIT
+    old = transcript[:cutoff]
+    kept = transcript[cutoff:]
+    compacted = []
+    for item in old:
+        if not isinstance(item, Mapping):
+            compacted.append(item)
+            continue
+        role = str(item.get("role") or "").strip().lower()
+        if role == "tool":
+            content = str(item.get("content") or "")
+            if len(content) > 200:
+                summary = (
+                    content[:100]
+                    + f"\n[...已压缩 {len(content) - 150} 字符...]\n"
+                    + content[-50:]
+                )
+                compacted.append({**dict(item), "content": summary})
+            else:
+                compacted.append(item)
+        else:
+            compacted.append(item)
+    state.transcript = compacted + kept
 
 
 def _note_source_discovery(
@@ -92,6 +143,15 @@ def _note_signature_result(
     run.duplicate_rejections.pop(signature, None)
     if envelope.status == "ok":
         failures.pop(failure_key, None)
+        from shinku.agent_runtime.reply_delivery import delivery_turn
+        if delivery_turn(run.context) is not None:
+            # direct_reply 下只要有其他工具成功执行，就重置此前只读拦截的连续计数，
+            # 防止长任务跨多轮后的偶发重复读取累计触发整任务熔断。
+            for prior_sig in [
+                key for key in list(run.duplicate_rejections)
+                if key != signature and (run.successful_signatures.get(key) or ("", 0))[0] == "observe"
+            ]:
+                run.duplicate_rejections.pop(prior_sig, None)
         # The three-attempt cap is for failures, not successful polling
         # with fresh results. Duplicate/no-progress guards still apply.
         run.signature_attempts[signature] = 0

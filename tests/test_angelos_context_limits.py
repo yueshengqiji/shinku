@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from test_angelos_controls import controls
 from shinku.angelos.models import ModelControls
 from shinku.llm.model_limits import model_limits
+from shinku.llm.native_messages import NativeProtocolError
 from shinku.agent.loop import AgentLoop
 from shinku.agent_runtime.contracts import AgentBoundaryError
 from shinku.agent_runtime.context import build_execution_prompt
@@ -93,15 +94,31 @@ def test_capacity_api_checks_origin_token_and_busy_tasks(tmp_path,controls):
     (AgentBoundaryError('execution_context_oversized'),'execution_context_oversized'),
     (AgentBoundaryError('conversation_authorization_changed'),'conversation_authorization_changed'),
     (AgentBoundaryError('secret fixture error body'),'AgentBoundaryError'),
+    (NativeProtocolError('context_summary_failed'),'context_summary_failed'),
+    (NativeProtocolError('secret fixture error body'),'NativeProtocolError'),
     (RuntimeError('secret fixture error body'),'RuntimeError'),
 ])
 def test_planner_error_keeps_code_and_location_without_exception_body(error,detail):
     def planner(*,state):raise error
     result=AgentLoop(planner=planner,handlers={}).run(task_id='fixture',context={})
     assert result.status=='failed' and result.reason=='planner_error:'+detail
+    assert result.final_text and '任务规划中断' in result.final_text
     diagnostic=result.progress['planner_failure']
     assert diagnostic['stage']=='planning' and diagnostic['frames'][-1]['function']=='planner'
     assert 'secret fixture' not in json.dumps(diagnostic)
+
+
+def test_planner_error_with_upstream_diagnostic_produces_detailed_report():
+    from shinku.llm.native_messages import NativeProtocolError
+    detail = {'category': 'auth_unavailable', 'http_status': 503, 'provider_code': 'auth_unavailable'}
+    err = NativeProtocolError('context_summary_failed', detail=detail)
+    def planner(*, state): raise err
+    result = AgentLoop(planner=planner, handlers={}).run(task_id='fixture', context={})
+    assert result.status == 'failed'
+    assert result.reason == 'planner_error:context_summary_failed'
+    assert '上下文摘要整理失败' in result.final_text
+    assert 'auth_unavailable' in result.final_text and '503' in result.final_text
+    assert result.progress['planner_failure']['call_failure']['category'] == 'auth_unavailable'
 
 
 def test_native_unknown_window_uses_resource_bound_without_losing_source():

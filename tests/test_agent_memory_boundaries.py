@@ -167,6 +167,8 @@ def test_forget_cascades_to_experience_and_blocks_late_index_and_auto_history(tm
         assert late['status']=='forgotten'
         _,_,ctx2=seed(f,'two',text='继续处理其他工作')
         raw=conversation_source(f[2].read('conversation',f[3]['id'])['turns'][:-1],include_ids=True)['content']
+        assert store.forgotten_tasks('owner', binding, task['session'], ['one', 'two']) == {'one'}
+        assert store.forgotten_tasks('owner', binding, 'angelos:other', ['one']) == set()
         assert '白鸽' not in f[1].memory.focused_history(ctx2,raw)
         assert f[1].memory.snapshot(ctx2)['continuity']['omitted_forgotten_sources']==1
         assert '白鸽' in f[2].read('conversation',f[3]['id'])['turns'][0]['text']

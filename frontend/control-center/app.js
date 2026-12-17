@@ -325,16 +325,28 @@ function renderTraces(traces) {
   }).join('')}</div>`);
 }
 
+function autonomousEvaluationHTML(evaluation) {
+  if (!evaluation) return '';
+  const main = `自主回合采样 ${esc(evaluation.turns)} 轮 · 模型请求 ${esc(evaluation.requests)} 次`
+    + ` · 发言 ${esc(evaluation.sent)} · 沉默 ${esc(evaluation.silent)} · 作废 ${esc(evaluation.discarded)}`
+    + ` · 审查请求 ${esc(evaluation.review_requests)} · 已报告输入 ${esc(evaluation.input_tokens)} Token`;
+  const notes = `未知用量请求 ${esc(evaluation.unknown_usage_requests)} · 预算拦截 ${esc(evaluation.blocked_calls)}`
+    + ` · 旧记录模式未知 ${esc(evaluation.legacy_turns)}${evaluation.partial ? ' · 记录不完整' : ''}`
+    + '；当前可见追踪采样，非累计账单。';
+  return `<div class="memory-summary">${main}<br><small>${notes}</small></div>`;
+}
+
 function renderAttention(payload) {
   const target = document.getElementById('attention-traces');
   const items = Array.isArray(payload?.items) ? payload.items : [];
   const summary = payload?.summary || {};
+  const evaluationText = autonomousEvaluationHTML(payload?.evaluation);
   if (!payload?.available || !items.length) {
-    setHTML(target, '<div class="empty">暂无注意力记录；事件只保留有限元数据，不保存消息原文。</div>');
+    setHTML(target, `${evaluationText}<div class="empty">暂无注意力记录；事件只保留有限元数据，不保存消息原文。</div>`);
     return;
   }
   const headline = `最近 ${esc(summary.window_items ?? items.length)} 条：入站接受 ${esc(summary.admitted ?? 0)} / 拦截 ${esc(summary.filtered ?? 0)}；注意力调度 ${esc(summary.scheduled ?? 0)} / 未调度 ${esc(summary.not_scheduled ?? 0)}`;
-  setHTML(target, `<div class="memory-summary">${headline}</div><div class="trace-list">${items.slice(0, 80).map((item) => {
+  setHTML(target, `${evaluationText}<div class="memory-summary">${headline}</div><div class="trace-list">${items.slice(0, 80).map((item) => {
     const admission = item.admission || {};
     const route = item.route || {};
     const attention = item.attention || {};

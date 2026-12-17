@@ -17,6 +17,44 @@ from shinku.phase_timing import PHASES, clean_span, summarize_phases
 from shinku.llm.cache_prefix import clean_prefix
 
 
+PHASES_PER_BINDING = 512
+PHASE_CAPACITY = 32768
+PHASE_PRUNE_BATCH = 256
+HIGH_MISS_THRESHOLD = 50_000
+# 该部分索引只包含可能触线的终态回执，实时轮询按同一条件读取本轮绑定。
+_HIGH_MISS = f"""status NOT IN ('started','unknown') AND COALESCE(
+    json_extract(payload,'$.usage.cache_miss_tokens'),
+    json_extract(payload,'$.usage.input_tokens') - json_extract(payload,'$.usage.cache_hit_tokens')
+) > {HIGH_MISS_THRESHOLD}"""
+
+
+def _cache_miss_update(row):
+    """按一条物理请求结算。只用可核对的缓存分项，未提供命中量不能视作零命中。"""
+    usage = row['usage']
+    total, hit, miss = (usage.get(key) for key in ('input_tokens', 'cache_hit_tokens', 'cache_miss_tokens'))
+    if miss is None:
+        # 带独立缓存创建量的旧回执无法确认 input 是否包含缓存读写量。
+        if total is None or hit is None or usage.get('cache_creation_tokens') is not None:
+            return None
+        miss = total - hit
+    if miss <= HIGH_MISS_THRESHOLD:
+        return None
+    if total is not None:
+        if miss > total or (hit is not None and hit + miss != total):
+            return None
+        hit = total - miss
+    elif hit is not None:
+        total = hit + miss
+    details = f'命中 {hit:,} token · 命中率 {hit / total:.1%}' if hit is not None else '命中量及命中率未知'
+    phase = PHASES.get(row.get('phase'), '未分类')
+    ended = row.get('started_at')
+    if ended is not None:
+        ended += row.get('elapsed_seconds') or 0
+    return {'id': f"cache-miss:{row['binding']}:{row['request_id']}", 'created': ended,
+            'source': 'provider_usage', 'is_error': True, 'is_fact_evidence': False,
+            'text': f"[error] 本次 API 请求缓存（{phase} · {row['request_id'][:8]}）· 未命中 {miss:,} token · {details}"}
+
+
 class UsageView:
     """独立展示库的唯一写入者；不保存提示词、模型正文、工具参数或凭据。
 
@@ -33,13 +71,27 @@ class UsageView:
         self.db.execute('''CREATE TABLE IF NOT EXISTS usage_calls (
             binding TEXT NOT NULL, request_id TEXT NOT NULL, status TEXT NOT NULL,
             payload TEXT NOT NULL, PRIMARY KEY(binding, request_id))''')
+        self.db.execute(f'CREATE INDEX IF NOT EXISTS usage_high_miss ON usage_calls(binding) WHERE {_HIGH_MISS}')
         # 仍使用本机用量库；阶段记录不写任务账本、不参与恢复或预算。
         self.db.execute('''CREATE TABLE IF NOT EXISTS phase_timings (
             binding TEXT NOT NULL, span_id TEXT NOT NULL, status TEXT NOT NULL,
             payload TEXT NOT NULL, PRIMARY KEY(binding, span_id))''')
-        self.db.commit()
+        self._initialize_phase_retention()
         if path:
             path.chmod(0o600)
+
+    def _initialize_phase_retention(self):
+        """旧版满库时会漏掉整轮事件；保存接管时刻，避免把此前任务误报为完整。"""
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            self.db.execute('CREATE TABLE IF NOT EXISTS phase_gaps (binding TEXT PRIMARY KEY)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS phase_retention (id INTEGER PRIMARY KEY, legacy_until REAL)')
+            if not self.db.execute('SELECT 1 FROM phase_retention WHERE id=1').fetchone():
+                count = self.db.execute('SELECT count(*) FROM phase_timings').fetchone()[0]
+                cutoff = time.time() if count >= PHASE_CAPACITY else None
+                self.db.execute('INSERT INTO phase_retention VALUES (1, ?)', (cutoff,))
+                self.db.execute('''INSERT OR IGNORE INTO phase_gaps SELECT binding FROM phase_timings
+                    GROUP BY binding HAVING count(*) >= ?''', (PHASES_PER_BINDING,))
 
     def __call__(self, event):
         try:
@@ -67,34 +119,60 @@ class UsageView:
             if callable(self.downstream):
                 self.downstream(event)
 
+    def _trim_phases(self, binding, newest):
+        """只淘汰计时样本，优先保留未结束阶段；缺口与淘汰在同一事务登记。"""
+        size = self.db.execute('SELECT count(*) FROM phase_timings WHERE binding=?', (binding,)).fetchone()[0]
+        if size > PHASES_PER_BINDING:
+            victims = self.db.execute('''SELECT rowid,binding FROM phase_timings WHERE binding=? AND rowid!=?
+                ORDER BY (status='started'), rowid LIMIT 1''', (binding, newest)).fetchall()
+        elif self.db.execute('SELECT count(*) FROM phase_timings').fetchone()[0] > PHASE_CAPACITY:
+            victims = self.db.execute('''SELECT rowid,binding FROM phase_timings WHERE rowid!=?
+                ORDER BY (status='started'), rowid LIMIT ?''', (newest, PHASE_PRUNE_BATCH)).fetchall()
+        else:
+            return
+        self.db.executemany('INSERT OR IGNORE INTO phase_gaps VALUES (?)', {(owner,) for _, owner in victims})
+        self.db.executemany('DELETE FROM phase_timings WHERE rowid=?', [(key,) for key, _ in victims])
+
     def observe_phase(self, event):
-        """每个阶段只留最新回执，终态不被迟到的开始事件覆盖；容量满时显式降级。"""
+        """开始和终态共用一个位置。只有新增阶段需要回收容量，旧终态始终优先于迟到的开始。"""
         try:
             row = clean_span(event)
+            payload = json.dumps(row)
             with self.lock, self.db:
-                exists = self.db.execute('SELECT 1 FROM phase_timings WHERE binding=? AND span_id=?',
-                                        (row['binding'], row['span_id'])).fetchone()
-                if not exists and (self.db.execute('SELECT count(*) FROM phase_timings WHERE binding=?',
-                    (row['binding'],)).fetchone()[0] >= 512
-                    or self.db.execute('SELECT count(*) FROM phase_timings').fetchone()[0] >= 32768):
-                    self.phase_healthy = False
-                    return
-                self.db.execute('''INSERT INTO phase_timings VALUES (?,?,?,?)
-                    ON CONFLICT(binding,span_id) DO UPDATE SET status=excluded.status,payload=excluded.payload
-                    WHERE phase_timings.status='started' ''',
-                    (row['binding'], row['span_id'], row['status'], json.dumps(row)))
+                inserted = self.db.execute('''INSERT INTO phase_timings VALUES (?,?,?,?)
+                    ON CONFLICT(binding,span_id) DO NOTHING''', (row['binding'], row['span_id'], row['status'], payload))
+                if inserted.rowcount:
+                    self._trim_phases(row['binding'], inserted.lastrowid)
+                elif row['status'] != 'started':
+                    self.db.execute('''UPDATE phase_timings SET status=?,payload=?
+                        WHERE binding=? AND span_id=? AND status='started' ''',
+                        (row['status'], payload, row['binding'], row['span_id']))
         except Exception:
             self.phase_healthy = False
 
     def read_phases(self, bindings):
         with self.lock:
             return [json.loads(row[0]) for binding in dict.fromkeys(bindings)
-                    for row in self.db.execute('SELECT payload FROM phase_timings WHERE binding=? LIMIT 512', (binding,))]
+                    for row in self.db.execute('SELECT payload FROM phase_timings WHERE binding=?', (binding,))]
 
-    def phases_complete(self):
-        # 饱和状态跨重启仍可见；不自动删除失败证据来换取“健康”状态。
+    def phase_sample(self, bindings, created):
+        """在同一次读取中取得该轮的样本和缺口，其他任务的容量淘汰不会污染这轮。"""
         with self.lock:
-            return self.phase_healthy and self.db.execute('SELECT count(*) FROM phase_timings').fetchone()[0] < 32768
+            cutoff, = self.db.execute('SELECT legacy_until FROM phase_retention WHERE id=1').fetchone()
+            legacy_gap = cutoff is not None and (created is None or created <= cutoff)
+            gap = any(self.db.execute('SELECT 1 FROM phase_gaps WHERE binding=?', (binding,)).fetchone()
+                      for binding in bindings)
+            return self.read_phases(bindings), legacy_gap or gap or not self.phase_healthy
+
+    def cache_miss_updates(self, bindings):
+        """准备与执行各有绑定；相同请求的流式回执、重复轮询和重连均沿用同一条记录。"""
+        with self.lock:
+            try:
+                payloads = [raw for binding in dict.fromkeys(bindings) for raw, in self.db.execute(
+                    f'SELECT payload FROM usage_calls WHERE binding=? AND {_HIGH_MISS}', (binding,))]
+            except sqlite3.Error:
+                return []  # 可选观测库不可读时仍展示任务和工具进度。
+        return [notice for raw in payloads if (notice := _cache_miss_update(json.loads(raw)))]
 
     def read(self, bindings):
         with self.lock:
@@ -172,16 +250,19 @@ def read_usage(host, cid, conversation):
                     task = host.service._get(scope, turn['task_id'])
                     host.service._grant(scope, task, 'inspect')
                 bindings.append(turn['task_id'])
+                # 子调用没有伪造工作台轮次；父会话用量显式包含同作用域关系中的子绑定。
+                family = getattr(host, 'subagents', None)
+                if family is not None:
+                    bindings.extend(row['child_id'] for row in family.rows(turn['task_id'])
+                        if (row['requester'], row['session']) == (scope.requester, scope.session))
             except Exception:
                 turns[turn['id']] = {'available': False}
                 missing_turns += 1
                 continue
         calls = host.usage_view.read(bindings)
-        phases = host.usage_view.read_phases(bindings)
-        complete = host.usage_view.phases_complete() and all(
-            sum(r['binding'] == binding for r in phases) < 512 for binding in bindings)
+        phases, truncated = host.usage_view.phase_sample(bindings, turn.get('created'))
         turns[turn['id']] = dict(summarize(calls), available=True,
-            performance=summarize_phases(phases, calls, truncated=not complete))
+            performance=summarize_phases(phases, calls, truncated=truncated))
         rows.extend(calls)
         spans.extend(phases)
         missing_turns += not bool(calls)

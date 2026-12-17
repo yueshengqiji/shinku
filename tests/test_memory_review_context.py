@@ -9,6 +9,7 @@ import pytest
 
 from shinku.agent.history_answer import review_history_answer
 from shinku.memory.tools import MemorySearchTool
+from shinku.memory.read_contract import lookup_receipt
 from test_history_answer import ledger, receipt
 from test_memory_read_acceptance import ANSWER, QUERY, SOURCE, bridge_factory
 from test_context_projection import NOW
@@ -39,7 +40,7 @@ def test_actual_reader_transfers_time_query_and_incomplete_coverage(bridge_facto
     memory.inspect=inspect
     reply = bridge(turn(QUERY, mid="coverage"))
     assert reply.agent_status == "completed", reply.final_text
-    lookup = MemorySearchTool._lookup_receipt(reads[0], query=QUERY)
+    lookup = lookup_receipt(reads[0], query=QUERY)
     assert lookup["query"] == "写长篇 安静 背景音乐"
     assert lookup["mode"] == mode
     assert lookup["read_at"]["unix"] == NOW
@@ -52,7 +53,7 @@ def test_actual_reader_transfers_time_query_and_incomplete_coverage(bridge_facto
     assert source["created_at"] < NOW
     if not (strategy == "legacy" and mode == "summary"):
         assert source["created_at"] == NOW - 40 * 86400
-    assert len(chat.calls) == 2 and chat.payload is None
+    assert len(chat.calls) == (3 if strategy == "model" else 2) and chat.payload is None
 
 
 def test_date_filtered_read_retains_its_actual_window_and_clock(bridge_factory):
@@ -69,7 +70,7 @@ def test_date_filtered_read_retains_its_actual_window_and_clock(bridge_factory):
 
 
 def test_missing_coverage_is_unknown_even_when_query_completed():
-    lookup = MemorySearchTool._lookup_receipt({"scope": "private:owner", "records": []}, query="旧事")
+    lookup = lookup_receipt({"scope": "private:owner", "records": []}, query="旧事")
     assert lookup["query_completed"] is True
     assert lookup["coverage"] == {"complete": False, "absence_means": "unknown"}
     assert lookup["read_at"] is None

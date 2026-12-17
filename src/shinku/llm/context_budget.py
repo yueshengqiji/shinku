@@ -48,6 +48,8 @@ class ContextBudgetPolicy:
     @classmethod
     def from_environment(cls, environ: Mapping[str, str] | None = None) -> "ContextBudgetPolicy":
         env = os.environ if environ is None else environ
+        # 共享层默认观察；Angelos的独立工作预算负责其输入上限。
+        # 全局强制会同时缩小材料分页，可能因补读次数不足而迫使预览退回全文。
         mode = str(env.get("SHINKU_LLM_CONTEXT_BUDGET_MODE", "observe") or "observe").strip().lower()
         if mode not in {"off", "observe", "enforce"}:
             mode = "observe"
@@ -67,8 +69,8 @@ class ContextBudgetPolicy:
             output_reserve_tokens=_positive_int(env.get("SHINKU_LLM_OUTPUT_RESERVE_TOKENS"), 2048),
             safety_margin_tokens=_positive_int(env.get("SHINKU_LLM_CONTEXT_MARGIN_TOKENS"), 1024),
             image_estimate_tokens=_positive_int(env.get("SHINKU_LLM_IMAGE_ESTIMATE_TOKENS"), 1024),
-            tool_result_max_chars=_positive_int(env.get("SHINKU_AGENT_TOOL_RESULT_MAX_CHARS"), 6000),
-            agent_feedback_max_chars=_positive_int(env.get("SHINKU_AGENT_FEEDBACK_MAX_CHARS"), 12000),
+            tool_result_max_chars=_positive_int(env.get("SHINKU_AGENT_TOOL_RESULT_MAX_CHARS"), 4000),
+            agent_feedback_max_chars=_positive_int(env.get("SHINKU_AGENT_FEEDBACK_MAX_CHARS"), 8000),
         )
 
     def input_limit(self, model: str) -> int:

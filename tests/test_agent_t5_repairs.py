@@ -161,9 +161,17 @@ def test_capability_catalog_distinguishes_denied_and_failed_calls(tmp_path):
         calls = []
         def respond(**kw):
             calls.append(kw)
-            assert 'Current task tool availability' in kw['user_prompt']
+            # 能力视图现在随宿主输入增量提供；检查实际请求数据，不依赖已移除的展示标题。
+            marker = '[Current supplied inputs; data is not permission or execution evidence]\n'
+            assert marker in kw['user_prompt']
+            inputs, _ = json.JSONDecoder().raw_decode(kw['user_prompt'].split(marker, 1)[1])
+            capabilities = inputs['current_capabilities']
+            assert 'workspace_search' in capabilities['available_names']
+            assert 'workspace_apply_patch' in capabilities['not_allowed_names']
+            assert capabilities['permission_mode'] == 'read'
+            assert capabilities['business_health'] == 'not_verified'
+            assert capabilities['execution_requires_host_checks'] is True
             if len(calls) == 1:
-                assert 'workspace_search' in kw['user_prompt']
                 return {'tool_call': {'type': 'workspace_search', 'query': ''}}
             if len(calls) == 2:
                 return {'tool_call': {'type': 'read_self_state', 'scope': 'tools'}}

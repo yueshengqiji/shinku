@@ -187,12 +187,14 @@ def test_real_bridge_lets_main_model_read_shared_sources_without_dispatch_or_jud
             return {'kind':'tool','tool_call':{'name':'memory_search','arguments':{
                 'mode':'retrieve','query':'','limit':8,'recorded_time':{'start':'','end':''},
                 'source_ids':[row['record_id'] for row in header['source_catalog']]}}}
+        if len(calls)==2:
+            return {'action':'answer'}
         assert GAME in options['user_prompt'] and REPLY in options['user_prompt']
         return {'kind':'final','text':'前面的原话还没有确定明晚的选择。'}
     chat.call_chat_json=model
     reply=bridge(turn(message,mid='current'))
     assert reply.agent_status=='completed',reply
-    assert len(calls)==2 and not reply.sent and not reply.background_task_id
+    assert len(calls)==3 and not reply.sent and not reply.background_task_id
     assert coordinator is None or not coordinator.list()
 
 
@@ -219,7 +221,9 @@ def test_native_sdk_preserves_catalog_handle_array_and_real_read_receipt(bridge_
                 assert name=='memory_search'
             return dict(role='assistant', content='', tool_calls=[dict(id='catalog-read', type='function',
                 function=dict(name=name, arguments=json.dumps(args)))]), 'tool_calls'
-        assert index==2 and GAME in messages and REPLY in messages
+        if index==2:
+            return dict(role="assistant", content='{"action":"answer"}'), "stop"
+        assert index==3 and GAME in messages and REPLY in messages
         assert 'memory_lookup' in messages
         if entry=='legacy':
             assert any(m['role']=='tool' and 'memory_lookup' in m['content'] for m in payload['messages'])
@@ -232,7 +236,7 @@ def test_native_sdk_preserves_catalog_handle_array_and_real_read_receipt(bridge_
         chat.call_chat_json=runtime.call_chat_json
         reply=bridge(turn('那边聊的安排呢？',mid='sdk-current'))
     assert reply.agent_status=='completed',reply
-    assert len(payloads)==2 and not reply.sent and not reply.background_task_id
+    assert len(payloads)==3 and not reply.sent and not reply.background_task_id
 
 
 @pytest.mark.parametrize('sender,kind,conversation', [('other','private','other'),('other','group','g-two')])

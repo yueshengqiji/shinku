@@ -8,6 +8,8 @@ import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 
+from .configuration import boolean_value
+
 
 @dataclass(frozen=True)
 class LifecyclePolicy:
@@ -87,6 +89,11 @@ class LifecyclePolicy:
         return self.mode != "off"
 
     @property
+    def review_enabled(self) -> bool:
+        """复核子开关可预填，但 off 模式不装配复核器、不启动队列。"""
+        return self.enabled and self.semantic_review_enabled
+
+    @property
     def revision(self) -> str:
         values = asdict(self)
         values.pop("mode")
@@ -106,10 +113,7 @@ class LifecyclePolicy:
                 continue
             try:
                 if isinstance(default, bool):
-                    parsed = str(raw).strip().lower()
-                    if parsed not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
-                        raise ValueError("invalid_boolean")
-                    value = parsed in {"1", "true", "yes", "on"}
+                    value = boolean_value(raw, error="invalid_boolean")
                 elif isinstance(default, int):
                     value = int(raw)
                 elif isinstance(default, float):

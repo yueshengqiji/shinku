@@ -5,7 +5,7 @@ import pytest
 
 from shinku.memory import MemoryPolicy, MemoryRouter, MemorySearchTool, MemoryService, MemoryStore
 from shinku.memory.projection.contracts import ProjectionPolicy
-from shinku.memory.query_time import normalize_recorded_time, recorded_time_window
+from shinku.memory.query_time import dialogue_period, normalize_recorded_time, recorded_time_window
 from test_context_projection import NOW, put
 from test_private_dialogue_continuity import turn
 
@@ -32,6 +32,10 @@ def memory(tmp_path):
     {"start": "2026-1-01", "end": ""},
     {"start": "2026-10-02", "end": "2026-10-02"},
     {"start": "2026-10-03", "end": "2026-10-02"},
+    {"start": "2026-10-02T00:00", "end": "2026-10-02"},
+    {"start": "2026-10-02T24:00", "end": ""},
+    {"start": "2026-10-02 12:00", "end": ""},
+    {"start": "2026-10-02T12:00+08:00", "end": ""},
 ])
 def test_invalid_saved_time_declarations_are_rejected(value):
     with pytest.raises(ValueError):
@@ -87,6 +91,38 @@ def test_exact_start_is_included_and_exact_end_is_excluded(memory):
     assert found == {rows["at_start"].record_id, rows["before_end"].record_id}
     assert rows["at_end"].record_id not in found
     assert inspection["coverage"]["requested_time_window"] == [start_at, end_at]
+
+
+def test_clock_bounds_without_query_or_mode_read_the_bounded_timeline(memory):
+    start = int(datetime(2026, 10, 2, 13, 20).timestamp())
+    end = int(datetime(2026, 10, 2, 13, 35).timestamp())
+    put(memory.store, "before", "Before the interval.", age=NOW-start+1)
+    inside = put(memory.store, "inside", "Inside the interval.", age=NOW-start)
+    put(memory.store, "after", "At the exclusive end.", age=NOW-end)
+    result = MemorySearchTool(memory).execute(
+        call={"recorded_time": {"start": "2026-10-02T13:20", "end": "2026-10-02T13:35"}},
+        context={"qq_turn": turn("查询当时聊天记录", mid="clock-bounds")})
+    inspection = result["state_updates"]["memory_inspection"]
+    assert inspection["coverage"]["time_filter_source"] == "explicit_recorded_time"
+    assert inspection["coverage"]["requested_time_window"] == [start, end]
+    assert [row["record_id"] for row in inspection["records"]] == [inside.record_id]
+
+
+def test_period_uses_the_host_calendar_across_midnight():
+    now = int(datetime(2026, 11, 1, 1).timestamp())
+    assert dialogue_period("我们昨天晚上说过什么？", now=now) == {
+        "start": "2026-10-31T18:00", "end": "2026-11-01T00:00",
+    }
+
+
+@pytest.mark.parametrize("question", [
+    "你记得我们什么时候聊过今天下午的展览吗？",
+    "把「今天下午我们聊了什么」翻译成英文",
+    "别回顾今天下午我们聊了什么",
+    "今天下午我和你在群里聊了什么？",
+])
+def test_period_leaves_other_requests_to_model_search(question):
+    assert dialogue_period(question, now=NOW) is None
 
 
 @pytest.mark.parametrize("recorded_time, expected", [

@@ -612,7 +612,7 @@ class MemoryService:
         only reads the current conversation scope and returns a bounded,
         provenance-preserving result for the Agent to summarize.
         """
-        if self.policy.projection.enabled and self.policy.projection.retrieval_strategy == "model":
+        if self.policy.projection.model_retrieval:
             if mode == "activity":
                 if recorded_time is not None:
                     from .query_time import normalize_recorded_time

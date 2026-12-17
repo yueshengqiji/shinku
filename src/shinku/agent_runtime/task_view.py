@@ -1,11 +1,14 @@
-"""Read-only task projection. Business, worker and delivery stores own facts.
+"""业务、工作者和送达账本的只读投影；账本仍是运行事实的唯一写入者。
 
-No cached authority, model call, task admission or natural-language report is
-used here. Cross-store reads are a bounded observation, not an atomic commit.
+get 在跨账本读取前后校对业务版本；这不是跨库原子事务，不缓存授权、不调用
+模型或提交任务。展示层消费 revision（兼容旧 version）及 action_facts，
+按钮能力不写回此处，也不能替代执行入口的最新句柄和授权检查。
 """
 from __future__ import annotations
 
 import copy
+import logging
+import uuid
 
 from shinku.agent.task_state import redact
 from .contracts import AgentScope
@@ -25,6 +28,15 @@ TASK_VIEW_GUIDANCE = (
 )
 _ACTIVE = {"running", "queued", "planning", "yielded", "waiting_background"}
 _STATES = _ACTIVE | {"completed", "failed", "canceled", "blocked", "partial", "waiting_user", "unverified", "interrupted"}
+_LOGGER = logging.getLogger(__name__)
+
+
+def _diagnostic(error):
+    """只关联诊断 ID 与异常类型；不记录异常正文、任务原文或凭据。"""
+    diagnostic_id = uuid.uuid4().hex
+    _LOGGER.warning('TaskView read failed diagnostic_id=%s error_type=%s',
+                    diagnostic_id, type(error).__name__)
+    return diagnostic_id
 
 
 def _texts(values, limit=24):
@@ -40,9 +52,10 @@ class TaskViewReader:
         self.stale_seconds = max(30, float(stale_seconds))
 
     @staticmethod
-    def _unavailable(reason):
+    def _unavailable(reason, *, error=None):
         return {"schema_version": 1, "available": False, "status": "unknown", "reason": reason,
-                "source": "task_view", "is_authority": False}
+                "source": "task_view", "is_authority": False,
+                **({"diagnostic_id": _diagnostic(error)} if error is not None else {})}
 
     def _read(self, scope, task_id):
         return self.store.get(task_id, requester=scope.requester, session=scope.session)
@@ -111,8 +124,8 @@ class TaskViewReader:
                     task["revision"], task.get("execution_attempt", 0)):
                 return self._unavailable("task_changed_during_read")
             return redact(view)
-        except Exception:
-            return self._unavailable("task_store_unavailable")
+        except Exception as exc:
+            return self._unavailable("task_store_unavailable", error=exc)
 
     def _derive(self, scope, task):
         now = float(self.clock())
@@ -139,13 +152,14 @@ class TaskViewReader:
             verified = False
         if status == "completed" and not verified and not conversation_reply:
             status, reason = "unverified", "completion_receipt_missing_or_stale"
-        record, worker_error = None, ""
+        record, worker_error, diagnostic_id = None, "", ""
         work_id = str(task.get("execution_work_id") or (task["task_id"] if task.get("execution_owner") == "agent_service" else ""))
         if work_id and self.coordinator is not None:
             try:
                 record = self.coordinator.get(work_id, profile_user_id=scope.requester, session_id=scope.session)
-            except Exception:
+            except Exception as exc:
                 worker_error = "coordinator_unavailable"
+                diagnostic_id = _diagnostic(exc)
             if not record:
                 worker_error = worker_error or "execution_owner_unavailable"
             elif (record.get("attempt") != task.get("execution_work_attempt", attempt)
@@ -168,7 +182,13 @@ class TaskViewReader:
         if worker_error and task.get("status") in _ACTIVE and status != "conflict":
             status, reason = "unknown", worker_error
         last_update = max(float(task.get("updated", 0)), float((record or {}).get("updated_at", 0)))
-        if status in _ACTIVE and now - last_update > self.stale_seconds:
+        parked = (status == 'waiting_background' and record and record.get('status') == 'blocked'
+                  and record.get('metadata', {}).get('model_wait') == task.get('progress', {}).get('model_wait')
+                  and bool(task.get('progress', {}).get('model_wait')))
+        parked = parked or bool(status == 'waiting_background' and record and record.get('status') == 'blocked'
+            and record.get('metadata', {}).get('task_dependencies') == task.get('progress', {}).get('subagent_wait')
+            and task.get('progress', {}).get('subagent_wait'))
+        if status in _ACTIVE and not parked and now - last_update > self.stale_seconds:
             status, reason = "unknown", "execution_state_stale"
         delivery, lease_expired = self._delivery(scope, task, now)
         event_store = getattr(self.store, "result_events", None)
@@ -195,9 +215,11 @@ class TaskViewReader:
             if any(r["required"] for r in expired):
                 information["required_status"] = "incomplete"
         return {"schema_version": 1, "available": True, "source": "task_view", "is_authority": False,
-            "task_id": task["task_id"], "attempt": attempt, "version": version, "updated": task.get("updated", 0),
+            "task_id": task["task_id"], "attempt": attempt, "version": version, "revision": version,
+            "updated": task.get("updated", 0),
             "observed_at": now, "scope": {"requester": scope.requester, "session": scope.session},
             "goal": self._goal(task), "goal_excerpt": True,
+            **({"diagnostic_id": diagnostic_id} if diagnostic_id else {}),
             "constraints": _texts(task.get("confirmed_constraints", []), 16),
             "status": status, "reason": reason,
             "worker_active": record.get("worker_active") if record else None,
@@ -210,6 +232,9 @@ class TaskViewReader:
                 "coordinator_recovered_after_restart": bool((record or {}).get("metadata", {}).get("recovered_after_restart")),
                 "finalization_pending": bool(task.get("result_commit_pending")),
                 "source": "agent_task_store_and_coordinator", "source_error": worker_error},
+            # 只暴露推导按钮需要的账本事实；不暴露授权凭据，也不提前运行恢复门。
+            "action_facts": {"resume_via_host_required": bool(task.get("execution_work_id")),
+                "material_supplement_count": len(task.get("material_supplements") or [])},
             "verification": {"verified": verified, "accepted": completion.get("accepted") is True,
                 "current_attempt": verification_current, "satisfied": satisfied, "missing": missing,
                 **({"layers": copy.deepcopy(completion["layers"]), "advisory": copy.deepcopy(completion.get("advisory", []))}
@@ -241,10 +266,11 @@ class TaskViewReader:
             return event_delivery if known_event else empty, False
         try:
             snapshot = self.delivery_reader(scope)
-        except Exception:
-            snapshot = {"available": False}
+        except Exception as exc:
+            snapshot = {"available": False, "diagnostic_id": _diagnostic(exc)}
         if not snapshot.get("available"):
-            return (event_delivery if known_event else {**empty, "status": "unknown", "reason": "delivery_store_unavailable"}), False
+            return (event_delivery if known_event else {**empty, "status": "unknown", "reason": "delivery_store_unavailable",
+                **({"diagnostic_id": snapshot['diagnostic_id']} if snapshot.get('diagnostic_id') else {})}), False
         rows = [row for row in snapshot.get("records", []) if row.get("task_id") == task["task_id"]
                 and row.get("task_attempt") == task.get("execution_attempt", 0)]
         if any(row.get("task_version", 0) > task["revision"] for row in rows):

@@ -7,6 +7,15 @@ Angelos 工作台，以及可选的 Goozma 经验学习实验框架（源码包�
 无人值守可靠性、跨平台全部功能或学习效果。请先读[已知限制](docs/KNOWN_LIMITATIONS.md)。
 本次更新是源码发布，不代表运行中的服务已升级，也不提供开箱即用的私人模型账号或工具。
 
+## 2026-12-18 开发者预览更新
+
+Angelos 现在可以在终端接回网页中的任务，按上下文预算承接之前的问答，并按需启动只读子代理。
+真红终端支持历史回看、附件和任务分支。详见[更新日志](docs/CHANGELOG.md)和[本次验证范围](docs/RELEASE_AUDIT.md)。
+
+**已有工作台的用户请先备份。** 新后端首次打开旧库时会迁移到版本 2。
+停止共用该库的进程，备份完整数据目录，再升级后端、网页和 CLI。
+回退前请阅读[工作台数据库兼容导出](docs/operations/angelos.md#工作台数据库版本与兼容导出)。
+
 ## 能力与边界
 
 | 部分 | 公共源码提供 | 使用前提 |
@@ -49,6 +58,38 @@ python -m shinku.angelos --port 8770 --data-root "$PWD/private/preview/angelos"
 Windows 命令是入口说明，不代表本版全部工具已在 Windows 验证；系统路径选择器当前依赖 Linux/Zenity。
 详细安装、Bot 后端与可信工厂接线见[使用指南](docs/GETTING_STARTED.md)。
 
+## 在终端接入 Angelos
+
+保持上面的工作台运行，在另一个终端进入同一仓库和虚拟环境，执行
+
+```sh
+python -m pip install -e ".[cli]"
+angelos doctor
+```
+
+`doctor` 用于检查连接。执行模型任务还需要给工作台配置可信工厂。
+[CLI 使用指南](docs/operations/angelos_cli.md)介绍了如何接回会话、查看工具记录和处理待批准操作。
+
+## 真红终端聊天
+
+```bash
+pip install -e '.[chat]'
+shinku chat
+```
+
+连接已运行的本机真红后端。角色头像和状态固定在顶部，对话区用 `PgUp` / `PgDn` 回看，
+`Enter` 发送，`Ctrl+Q` 退出。默认读取 `~/.local/share/shinku/portrait.png`，
+也可用 `--portrait` 指定本地图片。重开后会接着和真红聊，屏幕默认只显示本次启动后的消息。
+输入 `/history` 可查看当前终端对话保留的原文，每页最多 20 条。`PgUp` 往前翻，
+`PgDn` 往后翻，`Esc` 返回聊天。中途收到回复，历史页会提示「有新回复」并保留阅读位置。
+回看只读取本机数据，模型调用次数为零。若启动时指定了 `--session`，回看范围随这个名称确定。
+
+前后端均更新后，头像旁显示当前消息的实际进度。输入 `/attach 文件路径` 添加文件
+（路径含空格时直接粘贴即可），或按 `F3` 贴剪贴板图片。输入框上方会显示所选附件，
+用 `/detach 1` 移除第一份，按回车提交。每条最多两份，支持 UTF-8 文本（每份 512 KiB）
+和 PNG、JPEG、WebP、GIF（每份 4 MiB）。附件在选中时固定版本。真红的文本预览最多
+12,000 个字符，委托可按材料引用读取原件。剪贴板取图需要本机桌面剪贴板支持。
+
 ## 真正执行任务前
 
 Angelos 通过 `--factory module:callable` 接收可信本机 `ServiceHost`。
@@ -71,6 +112,7 @@ ZAYIN 仅对话，ALEPH 允许已装配并授权的工具免逐项确认。
 - 编辑器未保存草稿不能依赖刷新恢复；查看文件差异不代表差异一定由 Agent 产生。
 - 上下文用量可能是估算，容量取决于实际模型路由。缓存命中不是答案正确率。
 - 恢复前核对已发生的副作用；取消不等于回滚。不要反复点击继续来解决余额、协议或权限错误。
+- 工作台存储升级后，旧版不能直接打开新库；备份、停写与兼容导出见[工作台升级说明](docs/operations/angelos.md#工作台数据库版本与兼容导出)。
 - 模型、embedding、MCP 与 QQ 都是可选外部连接；配好之后才可能产生调用费用或实际发送。
 - 具体缺口、日志完整性与版本限制见[已知限制](docs/KNOWN_LIMITATIONS.md)。
 
@@ -80,7 +122,7 @@ ZAYIN 仅对话，ALEPH 允许已装配并授权的工具免逐项确认。
 - [已知限制与排错](docs/KNOWN_LIMITATIONS.md)
 - [安全与隐私](SECURITY.md)
 - [参与开发与测试](CONTRIBUTING.md)
-- [Angelos 工作台](docs/operations/angelos.md) · [独立记忆](docs/operations/angelos_memory.md)
+- [Angelos 工作台](docs/operations/angelos.md) · [终端 CLI](docs/operations/angelos_cli.md) · [独立记忆](docs/operations/angelos_memory.md)
 - [记忆设计](docs/MEMORY_DESIGN.md) · [完整文档导航](docs/INDEX.md)
 - [发布边界与验收](docs/RELEASE_AUDIT.md) · [第三方许可证](docs/THIRD_PARTY_LICENSES.md)
 

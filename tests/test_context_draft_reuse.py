@@ -72,13 +72,14 @@ def test_context_tool_rechecks_host_permission_and_never_grants_effect(denied):
         return {'task_id':'bound-task'}, grant
     runtime = SimpleNamespace(request_context_compaction=lambda binding,reason:
         requests.append((binding,reason)) or {'status':'requested','grants_permissions':False,'is_execution_evidence':False})
-    turn = SimpleNamespace(current=current, service=SimpleNamespace(executor=SimpleNamespace(profile=SimpleNamespace(runtime=runtime))))
+    # 与Service派发的凭据一致，显式绑定当前执行器，不借用全局默认值。
+    turn = SimpleNamespace(current=current, execution_runtime=runtime, service=SimpleNamespace(executor=SimpleNamespace(profile=SimpleNamespace(runtime=runtime))))
     result = ContextCompactionTool(turn).execute(call={'reason':'调查结束，进入成稿'},context={})
     assert len(requests) == (0 if denied else 1)
     assert 'is_execution_evidence' in str(result) and 'False' in str(result)
 
 
-def test_runtime_rejects_cross_binding_and_unknown_window(monkeypatch,tmp_path):
+def test_runtime_rejects_cross_binding_and_uses_working_budget_for_unknown_window(monkeypatch,tmp_path):
     from shinku.llm.native_messages import NativeProtocolError
     base=Summarizer();base.chat=bundle()
     runtime=AngelosRuntime(base,ReasoningView(tmp_path/'reasoning.sqlite3'),context_awareness=True)
@@ -87,7 +88,9 @@ def test_runtime_rejects_cross_binding_and_unknown_window(monkeypatch,tmp_path):
         with pytest.raises(NativeProtocolError,match='binding_changed'): runtime.request_context_compaction('two','整理')
         assert runtime.request_context_compaction('one','整理')['status']=='requested'
         monkeypatch.delenv('SHINKU_LLM_CONTEXT_WINDOW_TOKENS')
-        with pytest.raises(NativeProtocolError,match='window_unknown'): runtime.request_context_compaction('one','整理')
+        # Angelos已有独立工作预算；供应商窗口仍未知，不再禁止本任务主动整理。
+        assert runtime.request_context_compaction('one','整理')['status']=='requested'
+        assert runtime.context_window_tokens()==0
 
 
 @pytest.mark.parametrize('late_contract,isolated',[(False,False),(True,False),(False,True)])

@@ -27,6 +27,7 @@ from shinku.agent.loop import AgentDecision, AgentState
 from shinku.agent.reply_body import finalize_reply, is_silence_marker
 from shinku.agent.task_state import AgentTaskStore
 
+from .cards import empty_forward_only
 from .reply_models import QQAgentReply
 from .action_promises import has_unstarted_action_promise, unstarted_action_reply
 from .query_grounding import QUERY_NOT_EXECUTED_REPLY, unverified_query_reason
@@ -61,6 +62,12 @@ def select_chat_route(
     2. `_resolve_attention`: 处理自主注意力静默标记（is_silence_marker），防止未被唤醒的主动插话打扰用户；
     3. `_validate_direct_route`: 宿主层审查。若涉及历史问答，必须验证证据来源，不可信赖模型自由作答。
     """
+    if empty_forward_only(prepared_turn.turn):
+        deps.effects.trace(prepared_turn.trace_id, "forward_read", status="unavailable", reason="fetch_failed_or_empty")
+        return deps.effects.deliver(
+            prepared_turn.turn, "合并转发收到了，但没能读到里面的聊天内容。",
+            agent_status="partial", reason="forward_body_unavailable", trace_id=prepared_turn.trace_id,
+        )
     selection = _select_model_route(prepared_turn, deps)
     if isinstance(selection, QQAgentReply):
         return selection
@@ -214,6 +221,7 @@ def deliver_direct_chat(
     selection: QQTurnDecision,
     *,
     deps: QQChatRoutingDependencies,
+    publication_guard=None,
 ) -> QQAgentReply:
     """直接文本对话交付及安全闸门。
 
@@ -256,10 +264,26 @@ def deliver_direct_chat(
             reply_text, outcome=decision.outcome,
         )
         if not verdict.accepted:
-            return deps.effects.deliver(
-                turn, "这项操作还没有得到实际执行和核验，不能确认已经完成。",
-                agent_status="failed", reason="direct_reply_unverified", trace_id=trace_id,
-            )
+            from collections.abc import Mapping
+            from shinku.agent.verification_text import claims_success, extract_user_messages
+            from shinku.agent.verification_rules import _EXPLICIT_ACTION_REQUEST
+
+            state_view = AgentState(context=context, transcript=list(initial_transcript))
+            user_messages = extract_user_messages(state_view)
+            contract = context.get("agent_completion_contract") if isinstance(context, Mapping) else None
+            has_contract_requirements = bool(contract and isinstance(contract, Mapping) and contract.get("requirements"))
+            user_has_explicit_action = any(bool(_EXPLICIT_ACTION_REQUEST.search(m)) for m in user_messages)
+            model_claimed_action = claims_success(reply_text)
+
+            # 关键边界与防误杀：
+            # 仅当模型口头声称完成操作/查证（虚报幻觉）、或存在硬性执行契约 requirements、
+            # 或用户本轮明确提出显式动作指令未履约时，才拦截并替换为未核验错误提示；
+            # 对于技术探讨、读后感或日常交流等直接对话，模型未声称完成操作时，不得抹杀回复。
+            if model_claimed_action or has_contract_requirements or user_has_explicit_action:
+                return deps.effects.deliver(
+                    turn, "这项操作还没有得到实际执行和核验，不能确认已经完成。",
+                    agent_status="failed", reason="direct_reply_unverified", trace_id=trace_id,
+                )
     suppressed = _suppressed_autonomous_reply(selection, deps)
     if suppressed is not None:
         return suppressed
@@ -269,18 +293,30 @@ def deliver_direct_chat(
             "工具调用生成失败，内部重试也未恢复；这次还没有执行操作。",
             agent_status="failed", reason="tool_protocol_recovery_failed", trace_id=trace_id)
     deps.effects.trace(trace_id, "chat_decision", kind="direct_reply")
-    return deps.effects.deliver(
-        turn,
-        reply_text,
-        agent_status="waiting_user" if decision.kind == "wait" else
-            decision.outcome if decision.outcome in {"failed", "blocked", "partial", "waiting_background"} else "completed",
-        reason=(decision.reason or "chat_clarification") if decision.kind == "wait" else
+    resolved_status = (
+        "waiting_user" if decision.kind == "wait" else
+        decision.outcome if decision.outcome in {"failed", "blocked", "partial", "waiting_background"} else "completed"
+    )
+    # 仅在模型直复有效且未被宿主拦截为失败/阻塞时透传模型 emotion，避免错误回复误带正面情绪。
+    model_emotion = (
+        str(context.get("qq_model_emotion") or "")
+        if (context.get("qq_chat_model_decision_valid") and resolved_status not in {"failed", "blocked"})
+        else ""
+    )
+    deliver_kwargs: dict[str, Any] = {
+        "agent_status": resolved_status,
+        "reason": (decision.reason or "chat_clarification") if decision.kind == "wait" else
             "chat_generation_failed" if decision.outcome == "failed" and reply_text == deps.effects.direct_chat_fallback
             and not context.get("qq_chat_model_decision_valid") else
             decision.reason if context.get("agent_tool_decision_mode") == "task"
             and not context.get("qq_chat_model_decision_valid") and decision.reason else "direct_chat_reply",
-        record_memory=not is_poke,
-        track_chat_flow=not is_poke,
-        trace_id=trace_id,
-        autonomous_authorized=bool(context.get("qq_chat_model_decision_valid")),
-    )
+        "record_memory": not is_poke,
+        "track_chat_flow": not is_poke,
+        "trace_id": trace_id,
+        "autonomous_authorized": bool(context.get("qq_chat_model_decision_valid")),
+    }
+    if model_emotion:
+        deliver_kwargs["emotion"] = model_emotion
+    if publication_guard is not None:
+        deliver_kwargs["publication_guard"] = publication_guard
+    return deps.effects.deliver(turn, reply_text, **deliver_kwargs)

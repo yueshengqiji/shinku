@@ -67,6 +67,22 @@ def test_hardlink_and_permission_downgrade_cannot_write(files,tmp_path):
         f.save(w,'a','two',old['version'])
 
 
+def test_workspace_read_only_prevents_web_editor_save_even_in_aleph(files):
+    editor, wid, root = files
+    path = root / 'draft.md'
+    path.write_text('old', encoding='utf-8')
+    editor.permissions.select('aleph', editor.permissions.revision)
+    data = {'name': '分析', 'path': str(root), 'description': '整理项目', 'access': 'read_only'}
+    editor.store.workspace(data, wid)
+    old_client_update = {key: value for key, value in data.items() if key != 'access'}
+    assert editor.store.workspace(old_client_update, wid)['access'] == 'read_only'
+    shown = editor.open(wid, path.name)
+    assert shown['content'] == 'old' and not shown['editable']
+    with pytest.raises(PermissionError, match='file_edit_not_permitted'):
+        editor.save(wid, path.name, 'new', shown['version'])
+    assert path.read_text() == 'old' and editor.store.list('manual_file_edit') == []
+
+
 def test_git_changes_are_against_head_including_staged_and_untracked(files):
     f,w,r=files
     def git(*args):

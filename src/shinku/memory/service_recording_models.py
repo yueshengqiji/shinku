@@ -13,6 +13,7 @@ class MemoryObservedMessage:
     conversation_id: str = ""
     conversation_type: str = ""
     text: str = ""
+    shared_card: str = ""
     has_media: bool = False
     attachments: tuple[Any, ...] = ()
     quoted_text: str = ""

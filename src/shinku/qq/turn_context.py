@@ -14,6 +14,7 @@ from typing import Any
 from shinku.character import SHINKU_CHARACTER
 from shinku.agent.loop import AgentState
 
+from .cards import forward_note
 from .mentions import group_mention_targets
 from .message import IncomingMessage
 from .routing import ReplyRoutePolicy
@@ -377,6 +378,7 @@ def transcript(
         card_text = str(getattr(message, "card_context", "") or "").strip()
         if card_text:
             # 外部资料进入 user 资料区；不更换原作者或提升为系统指令。
+            text = "\n".join(filter(None, (text, forward_note(card_text))))
             text = f"{text}\n[QQ资料所属消息：{message_id}]\n{card_text}".strip()
         quoted_text = str(getattr(message, "quoted_text", "") or "").strip()
         if quoted_text:
@@ -451,6 +453,7 @@ def event_context(turn: QQTurn, *, bot_ids: Sequence[str] = ()) -> dict[str, Any
             "target_id": next(str(raw.get(key) or "").strip() for key in ("target_id", "targetId")
                               if str(raw.get(key) or "").strip()),
             "target_is_bot": True,
+            "recent_group_lines": message.poke_group_lines if turn.conversation_type == "group" else (),
         }
     return {}
 

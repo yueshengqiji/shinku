@@ -58,8 +58,22 @@ def validate_plan(value, task, *, advisory=False):
         for item in v:
             text(item)
     fields = {'reason', 'current_step', 'next_action', 'blocker', 'findings', 'hypotheses', 'steps'}
-    if not isinstance(value, dict) or set(value) - {'objects', 'decisions', 'ruled_out'} != fields:
+    optional = {'objects', 'decisions', 'ruled_out'} | ({'objective', 'prior_turn_id', 'reuse_prior_reply'} if advisory else set())
+    if not isinstance(value, dict) or set(value) - optional != fields:
         fail()
+    if 'objective' in value:
+        # 目标定位是模型对本轮输入的解释，不能填写已验收、用户已确认或授权等状态。
+        objective = value['objective']
+        if not isinstance(objective, dict) or set(objective) != {'target', 'entrypoint', 'expected_result'}:
+            fail('work_plan_objective_invalid')
+        for part in objective.values():
+            text(part, 600)
+    if 'prior_turn_id' in value:
+        if 'objective' not in value:
+            fail('work_plan_objective_required')
+        text(value['prior_turn_id'], 128)
+    if 'reuse_prior_reply' in value and (type(value['reuse_prior_reply']) is not bool or 'prior_turn_id' not in value):
+        fail('work_plan_prior_reply_invalid')
     text(value['reason']); text(value['current_step'], 32, empty=True)
     text(value['next_action'], empty=True); text(value['blocker'], empty=True)
     texts(value['findings']); texts(value['hypotheses'])

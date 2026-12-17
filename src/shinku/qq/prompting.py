@@ -51,6 +51,35 @@ class _PromptSections:
     system_blocks: list[str]
 
 
+def _dialogue_sources(view, group, turn):
+    """只传回当前私聊确实展示且绑定版本的用户原话；目录、摘要和助手推测均不能充作进度。"""
+    if not isinstance(view, Mapping) or not view.get("rendered") or group.state != "selected" or not turn or turn.conversation_type != "private":
+        return ()
+    scope = f"private:{turn.conversation_id}"
+    requester = next((str(m.sender_id) for m in turn.messages if m.message_id == turn.primary_message_id), "")
+    if not requester:
+        return ()
+    dependencies = set(group.handles)
+    result = []
+    for row in sorted(view.get("records", ()), key=lambda r: r.get("created_at", 0), reverse=True):
+        meta = row.get("attribution", {})
+        handle = (row.get("record_id"), row.get("scope"), row.get("source_version"))
+        if (handle not in dependencies or not handle[2] or row.get("representation") != "source"
+                or meta.get("sender_id") != requester or meta.get("owner_source_scope", handle[1]) != scope
+                or not row.get("text")):
+            continue
+        # 旧的被动接收行没有 role，按同一请求人的原消息标识核对，排除派生材料。
+        role = meta.get("role")
+        if not (row.get("layer") == "episodic" and role == "user"
+                or row.get("layer") == "observation" and role in (None, "", "user") and meta.get("message_id")
+                and row.get("source_id", "").removeprefix("owner:") == f"turn:{turn.conversation_id}:{meta['message_id']}"):
+            continue
+        result.append({"record_id": handle[0], "scope": handle[1], "source_version": handle[2],
+                       "role": "user", "created_at": row["created_at"], "created_at_iso": row["created_at_iso"],
+                       "text": row["text"]})
+    return tuple(result)
+
+
 def build_qq_prompt(
     state: AgentState, *, dependencies: QQPromptDependencies,
     include_agent_control: bool = True,
@@ -104,6 +133,8 @@ def build_qq_prompt(
     _append_time(parts, context, dependencies)
     return AgentPromptParts(
         user_prompt="\n\n".join(item for item in parts.user_context if item),
+        dialogue_sources=_dialogue_sources(projected, projection_group, context.get("qq_turn"))
+            if context.get("qq_query_history_only") else (),
         system_extra_blocks=tuple(item for item in parts.system_blocks if item),
     )
 
@@ -169,8 +200,10 @@ def _append_scope(parts: _PromptSections, context: Mapping[str, Any], deps: QQPr
             "primary_message_id": request_scope.primary_message_id,
             "requests": [{"message_id": message_id, "text": text} for message_id, text in request_scope.requests],
         }}, ensure_ascii=False))
-    permission_mode = str(context.get("agent_permission_mode") or deps.permission_mode())
-    parts.system_blocks.append(deps.permission_guidance(permission_mode))
+    # 宿主的全局档位不能当作访客的权限说明；访客另有本轮公开查询目录。
+    if not context.get("qq_guest_query_turn"):
+        permission_mode = str(context.get("agent_permission_mode") or deps.permission_mode())
+        parts.system_blocks.append(deps.permission_guidance(permission_mode))
 
 
 def _append_audience(parts: _PromptSections, context: Mapping[str, Any]) -> None:
@@ -316,7 +349,7 @@ def _append_turn_evidence(parts: _PromptSections, context: Mapping[str, Any], de
             parts.system_blocks.append(
                 "【群聊实体属性隔离与独立认知通道】\n"
                 "群聊中多人讨论的任何事件、特征、习惯、评价或槽点，所有属性严格绑定其原始主体。"
-                "无论话题如何跳转，绝对禁止跨主体发生属性迁移（严禁将第三方的属性或槽点张冠李戴套在当前发言者身上，严禁说“刚才那几条哪一条冤枉你了”等）！"
+                "无论话题如何跳转，主体属性保持精准对应，不得将第三方的属性、经历或槽点张冠李戴转移到当前发言者身上。"
                 "若发言者是主人（专属认知锚定）：对主人的了解只依据已经提供的真实相处记录与已确认理解，和群友的属性分别处理。"
                 "先回应主人实际表达的内容；需要判断就回到对应来源，资料不足时保留未知。"
                 "不凭亲疏猜心思，不用比较式反问制造默契，也不把群友的缺点转嫁给主人。"
@@ -369,12 +402,17 @@ def _append_turn_evidence(parts: _PromptSections, context: Mapping[str, Any], de
                     "只在当前问题确实涉及图片时使用，不要把所有追问都理解为在说图片。"
                     "只依据图片中能确认的内容回答，不要把图片之外的旧猜测当成事实。"
                 )
+            elif getattr(turn, "terminal_image_history", None) and turn.terminal_image_history.selected:
+                parts.system_blocks.append("本轮先附按上传顺序补读的旧图，再附当前消息的新图。每张图的来源见编号，按当前问题对照相关内容。")
             elif ready_count:
                 parts.system_blocks.append(
                     "【当前图片输入】\n"
                     "本轮包含直接发送或明确引用的图片，归属见图片来源标记。只依据实际看到的画面回答，"
-                    "看不清的部分直接说明，不要编造。"
+                    "看不清的部分直接说明，不要编造。对方接着上一轮补图时，结合前文尚未答完的问题继续答。"
+                    "画面和前文足够就直接回答；对方要查出处、核实时效，或答案确实缺少外部资料时，再联网。"
                 )
+            if getattr(turn, "local_terminal_request", False) and ready_count > 1:
+                parts.system_blocks.append("同一次附图也可能涉及不同话题。依当前提问判断图之间有无关联，只讨论相关画面。")
             if image_sources:
                 parts.user_context.append("【本轮实际图片来源，按附加图片顺序编号】\n" + json.dumps(
                     image_sources, ensure_ascii=False,
@@ -444,9 +482,12 @@ def _append_event(parts: _PromptSections, context: Mapping[str, Any]) -> None:
         parts.system_blocks.append(
             "【当前 QQ 戳一戳事件】\n"
             f"已核对戳戳目标 QQ {event['target_id']} 是当前机器人账号。"
-            f"{actor} 刚刚戳了戳当前角色的头像。这是一次轻互动，不是历史回忆请求；"
-            "不要检索旧聊天、不要编造额外经历，也不要调用工具，直接用当前角色的口吻回应这一下。"
+            f"{actor} 刚刚戳了戳当前角色的头像。自然回应这个动作，不要调用工具或检索旧聊天。"
         )
+        lines = event.get("recent_group_lines")
+        if lines:
+            parts.user_context.append("【戳一戳前的同群发言，按时间顺序】\n" + "\n".join(lines))
+            parts.system_blocks.append("刚才的话题和这次互动有关时可以顺势接话；无关时只回应戳戳。群友的话各归原发言者。")
 
 
 def _append_task(parts: _PromptSections, context: Mapping[str, Any], deps: QQPromptDependencies) -> None:

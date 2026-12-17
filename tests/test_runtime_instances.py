@@ -209,39 +209,115 @@ def test_default_host_does_not_discover_instances(tmp_path):
 
 @pytest.mark.parametrize('unavailable', [False, True])
 def test_correction_reaches_native_loop_with_bound_snapshot_no_extra_llm(tmp_path, unavailable):
-    """固定SDK回复验证新指导、旧错误历史和真实读取接线；不证明真实模型已学会纠错。"""
+    """验证纠正原话、历史信任边界和真实快照；固定 SDK 回复不证明模型学会纠错。
+
+    不把通用排错提示里的某个段落措辞当作输入保留证明。断言放在真实请求返回后，
+    避免测试断言被 SDK 包装成传输失败，掩盖究竟是哪一层缺失。
+    """
     from test_agent_conversation_loop import native_sdk
     from test_agent_runtime_boundary import settled
     from shinku.angelos.conversation_context import conversation_source
     service, write, _ = demo_service(tmp_path/'state')
-    history = conversation_source([{'text': '目标服务用什么模型', 'reply': '我此前误称目标是邻居，使用model-wrong。'}])['content']
-    with endpoint({'agent': {'live_models': {'chat': 'model-right', 'aux': 'model-right'}}}) as (url, requests):
-        registry = InstanceRegistry([instance(tmp_path, url=url, model='model-right')])
+    question = '目标服务 alpha 用什么模型'
+    old_answer = '我此前误称目标是邻居 beta，使用model-wrong。'
+    correction = '你把目标服务 alpha 和邻居 beta 搞错了，请核对 alpha 当前运行模型与保存配置'
+    history = conversation_source([{'text': question, 'reply': old_answer}])['content']
+    # 保存值故意不同于运行值；邻居也有独立端口，不能靠相同字符串误过来源断言。
+    with (endpoint({'agent': {'live_models': {'chat': 'model-running', 'aux': 'model-running'}}}) as (url, requests),
+          endpoint({'agent': {'live_models': {'chat': 'model-neighbor', 'aux': 'model-neighbor'}}}) as (neighbor_url, neighbor_requests)):
+        target = instance(tmp_path, url=url, model='model-saved')
+        neighbor = instance(tmp_path, name='beta', url=neighbor_url, model='model-neighbor-saved')
+        registry = InstanceRegistry([target, neighbor])
+        expected_answer = ('尚不能确认 alpha 的运行模型；保存值为 model-saved，不能据此认定已加载。'
+                           if unavailable else 'alpha 当前运行 model-running，保存配置为 model-saved，两者不同；之前的邻居判断不成立。')
         def respond(payload, count):
-            body = json.dumps(payload, ensure_ascii=False)
-            assert '用户纠正' in body and '待核实线索' in body
             if count == 1:
-                assert 'model-wrong' in body
                 return {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'inspect', 'type': 'function',
                     'function': {'name': 'inspect_runtime_instance', 'arguments': '{"instance_id":"alpha"}'}}]}, 'tool_calls'
-            assert count == 2 and 'model-right' in body and 'endpoint_binding' in body
-            answer = '尚不能确认目标实例的运行模型；保存值为model-right，不能据此认定已加载。' if unavailable else '已核对目标实例，运行模型为model-right，之前把邻居当目标的说法不成立。'
-            return {'role': 'assistant', 'content': json.dumps({'kind': 'final', 'text': answer, 'task_outcome': 'completed'})}, 'stop'
+            return {'role': 'assistant', 'content': json.dumps({'kind': 'final', 'text': expected_answer,
+                'task_outcome': 'completed'})}, 'stop'
+        host = None
         try:
             with native_sdk(respond) as (runtime, calls):
                 service.executor.profile = replace(service.executor.profile, runtime=runtime, runtime_meters_budget=True, native_tool_history=True)
                 host = ServiceHost(service, requester='owner', runtime_instances=registry)
-                host.instance_tools[1].probe = InstanceProbe(process_reader=process, endpoint_owner=lambda p, u: not unavailable and owns_endpoint(p, u))
+                inspected = []
+                probe = InstanceProbe(process_reader=process, endpoint_owner=lambda p, u: not unavailable and owns_endpoint(p, u))
+                original_inspect = probe.inspect
+                def inspect(entry, sections):
+                    inspected.append((entry.id, entry.service, entry.endpoint, tuple(sections)))
+                    return original_inspect(entry, sections)
+                probe.inspect = inspect
+                host.instance_tools[1].probe = probe
                 host.prepare = lambda *args: pytest.fail('no extra preparer')
                 port = host.port('one')
-                handle = port.submit(AgentTurnRequest('correction', '你把目标服务和邻居搞错了，请核对', history_context=history))
+                handle = port.submit(AgentTurnRequest('correction', correction, history_context=history))
                 view = settled(port, handle.task_id); result = port.result(handle.task_id)
                 assert view['status'] == 'completed', result
-                assert len(calls) == 2 and result['budget']['tools'] == 1
-                assert result['verification']['evidence'][0]['receipt_valid'] is True
-                assert requests == ([] if unavailable else ['/debug/hub/state']) and write.calls == 0
+                assert len(calls) == result['budget']['requests'] == 2 and result['budget']['tools'] == 1
+                for payload in calls:
+                    _assert_instance_correction_input(payload, correction, question, old_answer)
+                assert not any(m['role'] in {'tool', 'assistant'} for m in calls[0]['messages'])
+                assistant, = (m for m in calls[1]['messages'] if m['role'] == 'assistant')
+                invocation, = assistant['tool_calls']
+                assert invocation['id'] == 'inspect' and invocation['function']['name'] == 'inspect_runtime_instance'
+                assert json.loads(invocation['function']['arguments']) == {'instance_id': 'alpha'}
+                tool_message, = (m for m in calls[1]['messages'] if m['role'] == 'tool')
+                assert tool_message['tool_call_id'] == invocation['id']
+                receipt, _ = json.JSONDecoder().raw_decode(tool_message['content'])
+                snapshot = receipt['instance_snapshot']
+                host_receipt = json.loads(tool_message['content'].split('[host receipt]\n', 1)[1])
+                assert host_receipt['status'] == 'ok'
+                assert host_receipt['data']['state_updates']['instance_snapshot'] == snapshot
+                assert (snapshot['instance_id'], snapshot['service'], snapshot['endpoint']) == ('alpha', target.service, url)
+                assert snapshot['identity_source'] == 'host_registration' and snapshot['observed_at'] > 0
+                assert snapshot['process']['pid'] == os.getpid()
+                assert snapshot['saved'] == {'chat_model': 'model-saved', 'provider_id': 'alpha', 'source': 'saved_model_store'}
+                if unavailable:
+                    assert snapshot['running'] is None and snapshot['consistency'] == 'unknown'
+                    assert snapshot['endpoint_binding'] == 'unconfirmed' and snapshot['comparison_fields'] == []
+                    assert {'endpoint_owner_unconfirmed', 'running_model_unavailable'} <= set(snapshot['gaps'])
+                else:
+                    assert snapshot['running'] == {'chat_model': 'model-running', 'aux_model': 'model-running',
+                        'model_scope': 'service_runtime', 'source': 'running_service_api'}
+                    assert snapshot['consistency'] == 'different' and snapshot['comparison_fields'] == ['chat_model']
+                    assert snapshot['endpoint_binding'] == 'confirmed' and snapshot['gaps'] == []
+                assert inspected == [('alpha', target.service, url, ('models',))]
+                evidence, = result['verification']['evidence']
+                assert evidence['tool'] == 'inspect_runtime_instance' and evidence['receipt_valid'] is True
+                assert evidence['business_goal'] is False
+                layers = result['verification']['layers']
+                assert layers['goal_completion'] == 'not_verified' and layers['answer_evidence'] == 'not_reviewed'
+                assert result['execution_report']['text'] == expected_answer
+                assert requests == ([] if unavailable else ['/debug/hub/state']) and not neighbor_requests
+                assert write.calls == 0 and not write.path.exists()
+                assert all('SECRET' not in json.dumps(payload) for payload in calls)
         finally:
-            service.coordinator.shutdown(wait=True); service.task_store.close()
+            service.coordinator.shutdown(wait=True)
+            if host is not None:
+                host.close()
+            service.task_store.close()
+
+
+def _assert_instance_correction_input(payload, correction, question, old_answer):
+    """按实际消息角色和 JSON 字段核对来源，不靠整个 prompt 命中一个纠错关键词。"""
+    records = []
+    for message in payload['messages']:
+        if message['role'] != 'user':
+            continue
+        for line in message.get('content', '').splitlines():
+            if line.startswith('{'):
+                records.append(json.loads(line))
+    requirements, = (row for row in records if 'requests' in row and 'constraints' in row)
+    assert requirements['requests'] == [{'message_id': 'correction', 'text': correction}]
+    assert requirements['contract'] is None and requirements['constraints'] == []
+    historical, = (row for row in records if 'user' in row and 'assistant' in row)
+    assert historical == {'user': question, 'supplements': [], 'assistant': old_answer}
+    navigation, = (row for row in records if 'recent_tasks' in row)
+    # 当前历史协议以 usage 文本表达可信度；保留否定和线索边界，不恢复旧排错段落。
+    assert '待核实线索' in navigation['usage'] and '不代表当前状态或本轮授权' in navigation['usage']
+    assert navigation['recent_tasks'] == []
+    assert all('model-wrong' not in str(m.get('content', '')) for m in payload['messages'] if m['role'] == 'system')
 
 
 def test_missing_fields_and_malformed_saved_config_are_unknown(tmp_path):

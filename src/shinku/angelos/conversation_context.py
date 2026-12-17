@@ -6,15 +6,40 @@
 import json
 
 
-def conversation_source(turns, *, include_ids=False):
+def exchange(turn):
+    """只取用户可见问答，避免把工具正文、推理或执行授权复制到其他任务。"""
+    report = (turn.get('result') or {}).get('execution_report') or {}
+    return {'user': turn['text'], 'supplements': [s['text'] for s in turn.get('supplements', [])],
+            'assistant': turn.get('reply') or report.get('text', '')}
+
+
+def conversation_source(turns, *, include_ids=False, compacted_summary="", compacted_through_turn_id=""):
     messages, recent = [], []
-    for index, turn in enumerate(turns):
-        result, view = turn.get('result') or {}, turn.get('view') or {}
-        messages.append({'user': turn['text'],
-            'supplements': [s['text'] for s in turn.get('supplements', [])],
-            'assistant': turn.get('reply') or result.get('execution_report', {}).get('text', '')})
+    cut_index = -1
+    if compacted_summary and compacted_through_turn_id:
+        for idx, turn in enumerate(turns):
+            if turn.get('id') == compacted_through_turn_id:
+                cut_index = idx
+                break
+    elif compacted_summary and len(turns) > 2:
+        cut_index = len(turns) - 3
+
+    if cut_index >= 0 and compacted_summary:
+        summary_msg = {'user': '[历史对话已压缩归档]', 'supplements': [], 'assistant': compacted_summary}
+        if include_ids:
+            summary_msg['turn_id'] = 'compacted_history'
+        messages.append(summary_msg)
+        visible_turns = turns[cut_index + 1:]
+    else:
+        visible_turns = turns
+
+    for turn in visible_turns:
+        messages.append(exchange(turn))
         if include_ids:
             messages[-1]['turn_id'] = turn.get('id', '')
+
+    for index, turn in enumerate(turns):
+        result, view = turn.get('result') or {}, turn.get('view') or {}
         if not turn.get('task_id'):
             continue
         if result.get('verification', {}).get('layers', {}).get('policy') == 'conversation_reply':

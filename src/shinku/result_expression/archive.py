@@ -143,7 +143,7 @@ class ExpressionArchive:
         self.update(expression_id, scope=scope, change=change)
         return accepted
 
-    def recover_interrupted(self, expression_id, *, scope):
+    def recover_interrupted(self, expression_id, *, scope, style_prompt=None):
         """Expired generation falls back once; an unknown send never resends.
 
         Called only by the leased event consumer. Ordinary concurrent prepare
@@ -156,7 +156,7 @@ class ExpressionArchive:
                 source, projection = record["canonical_result"], record.get("presentation_projection")
                 from .selective import fallback_text
                 if record.get("content_policy") == "selective":
-                    text = fallback_text(source)
+                    text = fallback_text(source, style_prompt=style_prompt)
                 else:
                     blocks = (paragraph_blocks(source, projection, detail_policy_version=record.get("detail_policy_version", 0),
                               presentation_version=record.get("paragraph_presentation_version", 0))

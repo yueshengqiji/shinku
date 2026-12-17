@@ -15,8 +15,11 @@ from pathlib import Path
 import re
 import uuid
 
+from shinku.agent.task_state import PINNED_TASK_SQL
+
 from .contracts import AgentBoundaryError, bounded_text, canonical_hash
 from .information import content_hash, safe_source, source_text
+from .material_lookup import locate_page
 
 
 @dataclass(frozen=True)
@@ -71,7 +74,7 @@ class MaterialSource:
 
 
 _KINDS = {"related_message", "document", "attachment", "image", "executor_result", "clarification", "caller_data"}
-_PROVENANCE = {"message_id", "sender_id", "relation", "record_id", "source_version", "invocation_id"}
+_PROVENANCE = {"message_id", "sender_id", "relation", "record_id", "source_version", "invocation_id", "filename"}
 
 
 class TaskMaterialStore:
@@ -116,7 +119,8 @@ class TaskMaterialStore:
         try:
             if still_authorized() is not True:
                 raise AgentBoundaryError("material_authorization_denied")
-            current = self.store.get(task["task_id"], requester=task["requester"], session=task["session"])
+            # 核对材料时逐次读当前状态，生命周期清理留在登记/批次边界，避免每份材料扫描全库。
+            current = self.store.read_current(task["task_id"], requester=task["requester"], session=task["session"])
         except AgentBoundaryError:
             raise
         except Exception as exc:
@@ -196,8 +200,12 @@ class TaskMaterialStore:
         return safe, safe_source(provenance), origin, media
 
     def retain(self, task, source, *, authorization_ref):
+        return self._retain(task, source, authorization_ref=authorization_ref, allow_canceled=False)
+
+    def _retain(self, task, source, *, authorization_ref, allow_canceled):
         self.prune()
-        self.current(task, lambda: True)  # Registration is already a trusted host action.
+        # 登记仍是宿主动作；取消豁免仅供已通过恢复门的用户输入重建。
+        self._current(task, lambda: True, allow_canceled=allow_canceled)
         safe, provenance, origin, media = self._prepare(source)
         digest = content_hash(safe)
         registration = canonical_hash([self.scope(task), task["task_id"], source.source_id, source.kind,
@@ -290,10 +298,11 @@ class TaskMaterialStore:
         Called by host retention/reads, with a public explicit maintenance hook.
         No task revisions, model calls or background scheduler are involved.
         """
-        # 待回答任务保留原件和读取回执供恢复/审计；只延长存储，不延长来源
-        # 授权。_record仍拒绝过期/撤销材料，回答不能使旧登录或授权自动复活。
-        pinned = "SELECT task_id FROM agent_conversation_tasks WHERE json_extract(payload, '$.status') = 'waiting_user'"
-        condition = f"(expires<=? AND task_id NOT IN ({pinned})) OR task_id NOT IN (SELECT task_id FROM agent_conversation_tasks)"
+        # 用户补充的原件随任务保留，其他过期资料在人工等待时保留供审计。
+        # 这里只决定存储生命周期，不延长来源授权；普通读取仍拒绝旧租期/撤销引用。
+        pinned = f"SELECT task_id FROM agent_conversation_tasks WHERE {PINNED_TASK_SQL}"
+        user_input = "json_extract(payload,'$.kind')='clarification' AND json_extract(payload,'$.provenance.relation')='caller_clarification'"
+        condition = f"(expires<=? AND task_id NOT IN ({pinned}) AND NOT coalesce(({user_input}),0)) OR task_id NOT IN (SELECT task_id FROM agent_conversation_tasks)"
         with self.store._transaction() as db:
             expired = [r[0] for r in db.execute("SELECT reference FROM agent_task_materials WHERE " + condition,
                                                (self.store.clock(),)).fetchall()]
@@ -305,10 +314,11 @@ class TaskMaterialStore:
         return len(expired)
 
     def _record(self, reference, task):
-        self.prune()
+        # 逐项读取不清理其他材料；下方仍逐次核对原件、作用域、过期、撤销与摘要。
+        # retain及read_receipts等批次入口继续维护存储容量/过期原件。
         if not isinstance(reference, str) or not re.fullmatch(r"tm:[a-f0-9]{32}", reference):
             raise AgentBoundaryError("material_reference_invalid")
-        with self.store._transaction() as db:
+        with self.store.reading() as db:
             row = db.execute("SELECT payload FROM agent_task_materials WHERE reference=? AND scope=? AND task_id=?",
                 (reference, self.scope(task), task["task_id"])).fetchone()
         if not row:
@@ -349,7 +359,25 @@ class TaskMaterialStore:
         """
         self._resolve(reference, task=task, still_authorized=still_authorized, recovery=True)
 
-    def _resolve(self, reference, *, task, still_authorized, recovery, allow_canceled=None, require_same_revision=True):
+    def recoverable_input(self, reference, *, task, still_authorized):
+        from .material_inputs import input_source
+        source = input_source(self, reference, task=task, still_authorized=still_authorized)
+        return {'reference': reference, 'source_id': source.source_id} if source else None
+
+    def refresh_recovery_inputs(self, task, entries, *, authorization_ref, still_authorized):
+        from .material_inputs import refresh_inputs
+        return refresh_inputs(self, task, entries, authorization_ref=authorization_ref, still_authorized=still_authorized)
+
+    def tool_receipt_for_recovery(self, call, *, task, still_authorized):
+        """只为恢复预检读取绑定到原调用的回执，不记录模型读取次数。"""
+        locator = call.get("material_reference")
+        if not isinstance(locator, Mapping):
+            raise AgentBoundaryError("material_reference_unavailable")
+        return self._resolve(locator.get("reference"), task=task, still_authorized=still_authorized,
+                             recovery=True, tool_call=call)
+
+    def _resolve(self, reference, *, task, still_authorized, recovery, allow_canceled=None,
+                 require_same_revision=True, tool_call=None):
         # allow_canceled 默认必须跟随 recovery：恢复预检（check_retained_for_recovery）本来就
         # 要能在已取消任务上校验保留材料，若默认成 False，恢复流程会被误判为 material_task_canceled。
         if allow_canceled is None:
@@ -371,6 +399,17 @@ class TaskMaterialStore:
         item = references[reference]
         if item.get("content_sha256") != record["content_sha256"] or item.get("version") != record["version"]:
             raise AgentBoundaryError("material_version_conflict")
+        if tool_call is not None:
+            invocation_id = tool_call.get("id")
+            locator = tool_call["material_reference"]
+            # 目录只定位回执。原件必须由执行器产生，并绑定到要核对的同一调用。
+            if (not isinstance(invocation_id, str) or not invocation_id
+                    or record["kind"] != "executor_result" or record["grant_ref"] != "executor-return"
+                    or record["complete"] is not True
+                    or record["source_id"] != "tool:" + invocation_id
+                    or record["provenance"].get("invocation_id") != invocation_id
+                    or any(locator.get(k) != record[k] for k in ("version", "content_sha256"))):
+                raise AgentBoundaryError("material_invocation_conflict")
         if record["requires_revalidation"]:
             validator = self._validators.get(reference)
             try:
@@ -384,7 +423,7 @@ class TaskMaterialStore:
             if digest != record["origin"]["sha256"] or content_hash(safe_source(value)) != record["content_sha256"]:
                 raise AgentBoundaryError("material_version_conflict")
         self._current(task, still_authorized, allow_canceled=recovery)
-        return None if recovery else copy.deepcopy(record["content"])
+        return None if recovery and tool_call is None else copy.deepcopy(record["content"])
 
     def revoke(self, reference, *, task):
         record = self._record(reference, task)
@@ -398,6 +437,13 @@ class TaskMaterialStore:
         self._validators.pop(reference, None)
 
     def limits(self, task):
+        # 已有用量是高频读取；只有确实未初始化才进入原写事务并重新核对，防止并发覆盖。
+        with self.store.reading() as db:
+            row = db.execute("SELECT scope,payload FROM agent_task_material_limits WHERE task_id=?", (task["task_id"],)).fetchone()
+            if row:
+                if row[0] != self.scope(task):
+                    raise AgentBoundaryError("material_scope_conflict")
+                return self.decode(row[1])
         with self.store._transaction() as db:
             row = db.execute("SELECT scope,payload FROM agent_task_material_limits WHERE task_id=?", (task["task_id"],)).fetchone()
             if row:
@@ -412,18 +458,78 @@ class TaskMaterialStore:
                        (task["task_id"], self.scope(task), self.encode(record)))
             return record
 
-    def read(self, reference, *, task, still_authorized, offset=0, length=6000, provided=True):
+    def start_read_window(self, task, *, active_worker=False):
+        """已入队的恢复尝试首次执行时续期。旧格式视为第一个窗口，累计用量始终沿用。"""
+        attempt = task['execution_attempt']
+        with self.store._transaction() as db:
+            # 与续期共用同一事务，防止旧 worker 给已换尝试或已取消的任务改写时间窗。
+            current = db.execute("""SELECT json_extract(payload,'$.status') FROM agent_conversation_tasks WHERE task_id=? AND requester=?
+                AND session=? AND json_extract(payload,'$.execution_attempt')=?
+                AND coalesce(json_extract(payload,'$.cancel_requested'),0)=0
+                AND json_extract(payload,'$.status')!='canceled'""",
+                (task['task_id'], task['requester'], task['session'], attempt)).fetchone()
+            if not current:
+                raise AgentBoundaryError('material_attempt_conflict')
+            row = db.execute("SELECT payload FROM agent_task_material_limits WHERE task_id=? AND scope=?",
+                             (task['task_id'], self.scope(task))).fetchone()
+            if row is None:
+                raise AgentBoundaryError('material_limits_unavailable')
+            record = self.decode(row[0])
+            if active_worker:
+                # 分页时间窗跟随仍在工作的同一尝试。暂停、等待用户、旧 worker 均不能续期。
+                if (current[0] != 'running' or record.get('window_attempt', 1) != attempt
+                        or self.store.clock() <= record['deadline']):
+                    return record
+            elif record.get('window_attempt', 1) >= attempt:
+                return record
+            record.update(window_attempt=attempt, deadline=self.store.clock() + self.policy.read_deadline_seconds)
+            db.execute("UPDATE agent_task_material_limits SET payload=? WHERE task_id=? AND scope=?",
+                       (self.encode(record), task['task_id'], self.scope(task)))
+            return record
+
+    def _page_source(self, reference, task, still_authorized, shared_lookup):
+        """只有阅读入口接受宿主提供的跨轮定位；核验、撤销、原件登记仍严格归属原任务。"""
+        try:
+            source = self.resolve(reference, task=task, still_authorized=still_authorized)
+            return source, task
+        except AgentBoundaryError as exc:
+            if exc.code != 'material_reference_not_in_task' or shared_lookup is None:
+                raise
+        owner, call = shared_lookup(reference)
+        if (self.scope(owner) != self.scope(task) or owner['task_id'] == task['task_id']
+                or call.get('material_reference', {}).get('reference') != reference):
+            raise AgentBoundaryError('material_scope_conflict')
+        source = self._resolve(reference, task=owner, still_authorized=still_authorized,
+                               recovery=False, tool_call=call)
+        self.current(task, still_authorized)
+        return source, owner
+
+    def read(self, reference, *, task, still_authorized, offset=0, length=6000, provided=True,
+             find=None, field=None, limit=3, version=None, shared_lookup=None):
         if (type(offset) is not int or offset < 0 or type(length) is not int
-                or not 1 <= length <= self.policy.page_chars):
+                or not 1 <= length <= self.policy.page_chars
+                or type(limit) is not int or not 1 <= limit <= 3
+                or find is not None and (not isinstance(find, str) or not 1 <= len(find) <= min(length, 256))
+                or field is not None and (not isinstance(field, str) or not 1 <= len(field) <= 128)
+                or version is not None and (not isinstance(version, str) or not 1 <= len(version) <= 256)):
             raise AgentBoundaryError("material_read_range_invalid")
-        source = self.resolve(reference, task=task, still_authorized=still_authorized)
-        record = self._record(reference, task)
+        source, owner = self._page_source(reference, task, still_authorized, shared_lookup)
+        record = self._record(reference, owner)
         if record["kind"] == "image":
             raise AgentBoundaryError("material_image_requires_media_input")
-        text = source_text(source)
+        if version is not None and version != record["version"]:
+            raise AgentBoundaryError("material_version_conflict")
+        identity = [self.scope(task), task["task_id"], reference, offset, length]
+        navigation = {}
+        if find is not None or field is not None:
+            identity.extend([field, find, limit])
+            text, offset, navigation = locate_page(source, record, field=field, find=find,
+                                                  offset=offset, length=length, limit=limit)
+        else:
+            text = source_text(source)
         if offset > len(text):
             raise AgentBoundaryError("material_read_range_invalid")
-        read_id = canonical_hash([self.scope(task), task["task_id"], reference, offset, length])
+        read_id = canonical_hash(identity)
         self.limits(task)
         with self.store._transaction() as db:
             budget = self.decode(db.execute("SELECT payload FROM agent_task_material_limits WHERE task_id=?",
@@ -447,17 +553,24 @@ class TaskMaterialStore:
                     "next_offset": offset + len(content) if offset + len(content) < len(text) else None,
                     "remaining_chars": max(0, len(text) - offset - len(content)),
                     "page_sha256": hashlib.sha256(content.encode()).hexdigest(), "source": "host_material_reader"}
+                if record['task_id'] != task['task_id']:
+                    receipt.update(source_task_id=record['task_id'], consumer_task_id=task['task_id'],
+                                   source_call_id=record['provenance']['invocation_id'], historical_only=True)
+                if navigation:
+                    receipt.update(navigation)
+                    if navigation.get("field") != "source":
+                        receipt["source"] = "host_material_field_reader"
                 budget["reads"] += 1
                 budget["chars"] += len(content)
                 db.execute("UPDATE agent_task_material_limits SET payload=? WHERE task_id=? AND scope=?",
                            (self.encode(budget), task["task_id"], self.scope(task)))
                 db.execute("INSERT INTO agent_task_material_reads VALUES (?, ?, ?, ?, ?)",
                            (read_id, self.scope(task), task["task_id"], reference, self.encode(receipt)))
-        self.resolve(reference, task=task, still_authorized=still_authorized)
+        self._page_source(reference, task, still_authorized, shared_lookup)
         return receipt
 
-    def mark_provided(self, receipt, *, task, still_authorized):
-        self.resolve(receipt["reference"], task=task, still_authorized=still_authorized)
+    def mark_provided(self, receipt, *, task, still_authorized, shared_lookup=None):
+        self._page_source(receipt["reference"], task, still_authorized, shared_lookup)
         with self.store._transaction() as db:
             row = db.execute("SELECT payload FROM agent_task_material_reads WHERE read_id=? AND scope=? AND task_id=?",
                              (receipt["read_id"], self.scope(task), task["task_id"])).fetchone()
@@ -495,7 +608,8 @@ class TaskMaterialStore:
         # A redacted or transformed representation is not the complete file.
         if original != text or digest != origin.get("sha256"):
             return {}
-        pages = [page for page in self.read_receipts(task) if page.get("reference") == reference]
+        pages = [page for page in self.read_receipts(task) if page.get("reference") == reference
+                 and page.get("source") == "host_material_reader"]
         observed = next((page for page in pages if page.get("read_id") == receipt["read_id"]), None)
         fields = ("read_id", "reference", "content_sha256", "version", "offset", "returned_chars",
                   "total_chars", "page_sha256", "source")

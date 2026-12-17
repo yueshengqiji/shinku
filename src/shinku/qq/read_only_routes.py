@@ -9,7 +9,7 @@ from shinku.agent.loop import AgentDecision
 from shinku.agent.verification import SmartCompletionVerifier
 from shinku.conversation.routing import ObservationRoutePolicy
 
-from .query_models import PUBLIC_QUERY_MAX_TOOLS, QQReadOnlyRouteDependencies
+from .query_models import PUBLIC_QUERY_MAX_BATCH, QQReadOnlyRouteDependencies
 from .turns import QQTurn
 
 
@@ -65,16 +65,18 @@ def is_lightweight_public_query(
             or not deps.command_state.is_agent_enabled()):
         return False
     context = context if isinstance(context, Mapping) else {}
+    calls = decision.invocations or ((decision.invocation,) if decision.invocation else ())
+    if not calls or (deps.tool_decision_mode != "task" and len(calls) > PUBLIC_QUERY_MAX_BATCH):
+        return False
     turn = context.get("qq_turn")
     if isinstance(turn, QQTurn):
         if not deps.is_master_turn(turn):
-            return False
+            from .daily_reads import GUEST_PUBLIC_READS
+            if deps.tool_decision_mode != "task" or any(call.name not in GUEST_PUBLIC_READS for call in calls):
+                return False
         if any(effects & {"write", "delete", "send", "process_stop", "reminder"} for effects in
                 SmartCompletionVerifier._explicit_target_roles([deps.primary_request(turn)]).values()):
             return False
-    calls = decision.invocations or ((decision.invocation,) if decision.invocation else ())
-    if not calls or len(calls) > PUBLIC_QUERY_MAX_TOOLS:
-        return False
     safe = deps.public_handlers(context) if handlers is None else handlers
     policy = deps.policy_for_permission_mode(deps.command_state.permission_mode())
     allowed = deps.tool_names(context)

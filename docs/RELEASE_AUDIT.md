@@ -1,3 +1,33 @@
+# 2026-12-18 开发者预览发布验收
+
+本次在 Linux、Python 3.13 上检查独立公开快照。改动和迁移步骤见[更新日志](CHANGELOG.md)。
+
+- 公共测试可收集 10,103 项。选取 35 个测试文件中的 759 项，全部通过。没有运行全量测试。
+- 首轮 496 项通过，3 项因隔离环境没有显示器而跳过。随后使用随机命名的 X11 测试选区补跑这 3 项，全部通过。另有 260 项补充检查通过。
+- 覆盖发布范围、前端打包、CLI 安装和接回任务、工作台存储、对话承接、子代理、终端附件、记忆诊断、QQ 图片来源与公开查询等链路。对话测试核对模型实际收到的历史材料，不保证真实模型总能避免重复讲解。
+- 补齐 Pillow 和 prompt-toolkit 的许可证登记后，源码准入和发布范围检查通过。在全新虚拟环境离线安装本次 wheel 及 cli、chat 可选依赖，依赖兼容检查通过。依赖来自本地缓存，未验证在线安装。
+- 在源码树外确认导入路径和命令行入口。未装配模型的 Angelos 页面、JS、CSS 和初始化接口均返回 HTTP 200。
+- 公开提交只继承上一公开版本。检查了待发布路径、内容、私用导入和个人路径。开发记录、真实配置和测试运行日志不随源码分发。
+
+### 复验示例
+
+在安装了测试和构建依赖的隔离环境中，从仓库根目录执行下列命令。这里选取一部分关键用例。
+Linux 桌面上按仓库约定使用 `python scripts/run_desktop_batch.py --` 前缀。
+
+```sh
+python scripts/audit_shinku_release.py
+python -m pytest --collect-only -q tests
+python -m pytest -q tests/test_frontend_packaging.py tests/test_release_scope.py \
+  tests/test_angelos_dialogue.py tests/test_angelos_subagents.py \
+  tests/test_angelos_maint_a_turn_storage.py tests/test_angelos_cli_install.py \
+  tests/test_shinku_terminal_chat.py tests/test_qq_visual_continuity.py
+```
+
+本次未部署正式服务、调用真实模型、发送 QQ 消息或验证其他操作系统。
+更多限制见[已知限制](KNOWN_LIMITATIONS.md)。下方记录只适用于当时版本。
+
+---
+
 # 2026-11-01 开发者预览发布验收
 
 本次发布当前公共源码快照；不发布本机私用执行器、模型配置、数据库与历史回执。

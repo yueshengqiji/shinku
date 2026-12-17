@@ -18,6 +18,7 @@ from shinku.tools.execution import (
     ExecutionPolicy,
     ToolHandler,
     execute_invocation,
+    shell_session_scope_denied,
 )
 from shinku.tools.invocation import ToolInvocation, ToolResultEnvelope
 
@@ -310,6 +311,7 @@ class AgentLoop:
         state_observer: Callable[[AgentState, str], None] | None = None,
         interruption_check: Callable[[AgentState], str] | None = None,
         sliced: bool = False,
+        global_round_limit: int | None = None,
     ) -> None:
         self.planner = planner
         self.handlers = handlers or {}
@@ -321,6 +323,7 @@ class AgentLoop:
         self.state_observer = state_observer
         self.interruption_check = interruption_check
         self.sliced = bool(sliced)
+        self.global_round_limit = int(global_round_limit) if global_round_limit is not None else None
         self._checkpoint: AgentRunCheckpoint | None = None
         self.max_consecutive_observations = max(1, min(AGENT_MAX_ROUNDS_HARD_LIMIT, int(max_consecutive_observations or 4)))
         self.max_source_discovery_calls = max(1, min(128, int(max_source_discovery_calls)))
@@ -391,6 +394,7 @@ class AgentLoop:
             max_consecutive_observations=lambda: self.max_consecutive_observations,
             max_source_discovery_calls=lambda: self.max_source_discovery_calls,
             sliced=lambda: self.sliced,
+            global_round_limit=lambda: self.global_round_limit,
             checkpoint=lambda: self._checkpoint,
             set_checkpoint=self._set_run_checkpoint,
             new_state=lambda **kwargs: AgentState(**kwargs),
@@ -404,6 +408,7 @@ class AgentLoop:
             progress_class=lambda invocation: self._progress_class(invocation),
             is_source_discovery=lambda name: self._is_source_discovery(name),
             execute_and_record=lambda *args, **kwargs: self._execute_and_record(*args, **kwargs),
+            execute_read_batch=self._execute_read_batch,
         )
 
     def _set_run_checkpoint(self, checkpoint: AgentRunCheckpoint) -> None:
@@ -466,27 +471,60 @@ class AgentLoop:
         *,
         context: Any,
         approved: bool = False,
+        checkpoint_closeout: bool = False,
     ) -> ToolResultEnvelope:
+        self._start_tools(state, envelopes, (invocation,))
+        envelope = self._invoke_tool(invocation, context)
+        return self._record_tool_result(state, envelopes, invocation, envelope, context=context, approved=approved,
+                                        checkpoint_closeout=checkpoint_closeout)
+
+    def _start_tools(self, state, envelopes, invocations, *, append=False):
+        """统一在宿主线程计入预算、保存待执行快照，再启动实际调用。"""
         self._check_interruption(state, envelopes)
         from .budget import TaskBudgetExceeded, current_task_budget
         budget = current_task_budget()
         if budget is not None:
             try:
-                budget.use_tool()
+                for _ in invocations:
+                    budget.use_tool()
             except TaskBudgetExceeded:
                 raise _RunInterrupted(state, envelopes, budget.reason)
-        state.inflight_tool_calls = [{"name": invocation.name, "id": invocation.id,
-                                      "arguments": dict(invocation.arguments or {}), "status": "unknown"}]
+        if not append:
+            state.inflight_tool_calls = []
+        state.inflight_tool_calls.extend(
+            {"name": invocation.name, "id": invocation.id,
+             "arguments": dict(invocation.arguments or {}), "status": "unknown"} for invocation in invocations)
         # Checkpoint BEFORE a side effect; a process exit during execution must
         # leave an unknown receipt, not look like a safely unexecuted operation.
         self._observe_state(state, "running")
-        result, envelope = execute_invocation(
+
+    def _invoke_tool(self, invocation, context):
+        _, envelope = execute_invocation(
             invocation,
             handlers=self.handlers,
             context=context,
             policy=self.policy,
         )
-        del result  # planner 只消费规范 envelope，避免偷偷依赖 handler 的内部返回类型。
+        return envelope
+
+    def _execute_read_batch(self, state, envelopes, invocations, *, context):
+        from shinku.angelos.tool_batches import read_batch
+        from shinku.agent_runtime.reply_delivery import delivery_turn
+
+        # 工作线程只需要任务绑定。取消后主线程仍可写终态，不能把可被就地
+        # 更新的任务字典交给尚未返回的读取线程。
+        read_context = {**context, "agent_task_state": dict(context["agent_task_state"])}
+        results = read_batch(invocations,
+            lambda new, append: self._start_tools(state, envelopes, new, append=append),
+            lambda invocation: self._invoke_tool(invocation, read_context),
+            lambda: self._check_interruption(state, envelopes),
+            submit=delivery_turn(context).service.angelos_submit_read)
+        for invocation, envelope in zip(invocations, results, strict=True):
+            # 主线程按模型的调用顺序追加一对原生工具结果，保留尚未入账的调用。
+            yield invocation, self._record_tool_result(state, envelopes, invocation, envelope, context=context)
+
+    def _record_tool_result(self, state, envelopes, invocation, envelope, *, context, approved=False,
+                            checkpoint_closeout=False):
         material_session = context.get("agent_material_session") if isinstance(context, Mapping) else None
         material_reference = None
         if material_session is not None:
@@ -547,8 +585,14 @@ class AgentLoop:
             for key in observation_fields:
                 if key in updates:
                     call_record["data"]["state_updates"][key] = updates[key]
+        if (invocation.name == 'private_shell' and invocation.arguments.get('action') == 'poll'
+                and envelope.status == 'error' and envelope.executed is True):
+            # 将归属诊断随回执保存；进度轮询可直接显示，无需反复打开材料原件。
+            call_record['shell_session_scope_denied'] = shell_session_scope_denied(updates, envelope.model_feedback)
         if approved:
             call_record["approved"] = True
+        if checkpoint_closeout:
+            call_record["checkpoint_closeout"] = True
         state.tool_calls.append(call_record)
         envelopes.append(envelope)
         state.last_envelope = envelope
@@ -585,7 +629,7 @@ class AgentLoop:
                     ("verified_effects", "completion_targets", "background_task", "path", "bytes", "sha256", "http_status", "delivery_receipt",
                      "source_sha256", "source_path", "source_pages", "done_chunks", "chunk_count", "pdf_pages", "job_id", "translation_verified", "result_valid", "read_complete", "previous_sha256", "execution_session", "artifact_receipts")
                     if key in old_updates}}
-        state.inflight_tool_calls = []
+        state.inflight_tool_calls = [row for row in state.inflight_tool_calls if row["id"] != invocation.id]
         self._observe_state(state, "running")
         if self.workspace is not None and state.task_id:
             self._record_workspace_event(state, invocation, envelope)
@@ -643,7 +687,17 @@ class AgentLoop:
             observation_budget_rejections=state.observation_budget_rejections,
             completion=dict(state.completion),
             progress=dict(state.progress),
-            checkpoint=self._checkpoint if status in {"yielded", "waiting_user", "blocked"} else None,
+            checkpoint=(
+                self._checkpoint
+                if (
+                    status in {"yielded", "waiting_user", "blocked"}
+                    or (
+                        reason in {"conversation_output_empty", "model_output_empty"}
+                        and self._checkpoint is not None
+                    )
+                )
+                else None
+            ),
             answer_evidence=evidence.bound_to(str(final_text or "")),
         )
 

@@ -6,13 +6,16 @@ from collections.abc import Mapping
 
 
 def call_reply_model(model, *, trace_id: str = "", allow_stream: bool = True,
-                     relevance_guard=None, **options):
-    def stale_reason():
-        return relevance_guard("reply") if callable(relevance_guard) else ""
+                     relevance_guard=None, request_phase="", image_source="unknown", stream_guard_phase="reply", **options):
+    def stale_reason(phase="reply"):
+        return relevance_guard(phase) if callable(relevance_guard) else ""
 
     if reason := stale_reason():
         model.effects.trace(trace_id, "autonomous_relevance", status="suppressed", reason=reason)
         return dict(options["fallback"])
+    # 每次真实生成入口记录准备的图片数量；不是初始turn快照，也不保存图片或来源ID。
+    model.effects.trace(trace_id, "model_input", phase=request_phase or "answer",
+        model_image_count=len(options.get("user_images") or ()), source_kind=image_source)
     stream_call = getattr(model.runtime, "stream_chat_json", None)
     if not allow_stream or not model.stream_enabled() or not callable(stream_call):
         response = model.runtime.call_chat_json(**options)
@@ -25,7 +28,7 @@ def call_reply_model(model, *, trace_id: str = "", allow_stream: bool = True,
     model.effects.trace(trace_id, "chat_stream_start", publication="after_host_validation")
     try:
         while True:
-            superseded = stale_reason()
+            superseded = stale_reason(stream_guard_phase)
             if superseded:
                 break
             try:

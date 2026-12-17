@@ -1,7 +1,7 @@
 """两聊天入口只在已授权读取时交付引导，不强制工具或增加模型轮次。"""
 import pytest
 
-from test_memory_read_acceptance import bridge_factory
+from test_memory_read_acceptance import ANSWER, SOURCE, bridge_factory
 from test_private_dialogue_continuity import turn
 
 
@@ -18,6 +18,7 @@ def test_read_guidance_follows_actual_offer_without_forcing_plain_chat(bridge_fa
     call = chat.calls[0]
     instruction = "\n".join(call["system_extra_blocks"])
     assert ("【本地历史核对】" in instruction) is enabled
+    assert ("先用memory_search按具体主题找当时的问答" in instruction) is enabled
     assert bool(call.get("native_tools")) is enabled
     assert "【本地历史核对】" not in call["user_prompt"]
     assert message in call["user_prompt"]
@@ -58,3 +59,73 @@ def test_identity_fact_guidance_names_recall_without_hardcoding_any_person():
     joined = "。".join(identity_lines)
     assert "叫“" not in joined and "叫‘" not in joined
     assert not re.search(r"[（(][^）)]{1,6}[)）]是", joined)
+
+
+@pytest.mark.parametrize("entry", ["legacy", "task"])
+def test_attribution_correction_delivers_original_exchange_to_first_model_input(bridge_factory, entry):
+    from test_recent_dialogue_priority import pair
+
+    bridge, chat, service, _ = bridge_factory(entry, "accepted", read=False, master_user_ids=("owner",))
+    question, answer = pair(service.store, "exercise", "请给我一道灯塔校对题。",
+                            "灯塔校对题，标出三处错字。", age=4*86400)
+    for i in range(3):
+        pair(service.store, f"recent-{i}", "我先慢慢看。", "好的。", age=200-i*35)
+    response = bridge(turn("灯塔校对题是你出的呀。", mid="correction"))
+    assert response.agent_status == "completed"
+    assert len(chat.calls) == 1
+    first_prompt = chat.calls[0]["user_prompt"]
+    assert question.text in first_prompt and answer.text in first_prompt
+
+
+@pytest.mark.parametrize("entry", ["legacy", "task"])
+@pytest.mark.parametrize("retry_reads", [True, False])
+def test_history_answer_declaration_requires_execution_even_after_rephrasing(bridge_factory, entry, retry_reads):
+    bridge, chat, _, coordinator = bridge_factory(entry, "accepted", read=retry_reads)
+    original = chat.call_chat_json
+
+    def model(**options):
+        if not chat.calls:
+            chat.calls.append(options)
+            return {"kind": "history_answer", "text": "我看到以前有这件事了。"}
+        return original(**options)
+
+    chat.call_chat_json = model
+    result = bridge(turn("看看当时我们是怎么约定的。", mid="check"))
+    assert result.agent_status == ("completed" if retry_reads else "blocked")
+    assert result.final_text != "我看到以前有这件事了。"
+    assert "尚未取得查询回执" in "\n".join(chat.calls[1]["system_extra_blocks"])
+    if retry_reads:
+        assert result.final_text == ANSWER
+        assert result.reason == "lightweight_perception_fast_track"
+        assert SOURCE in chat.calls[2]["user_prompt"]
+    else:
+        assert len(chat.calls) == 2 and ANSWER not in result.final_text
+    assert coordinator is None or not coordinator.list()
+
+
+@pytest.mark.parametrize("entry", ["legacy", "task"])
+def test_unavailable_memory_cannot_be_replaced_by_a_claim(bridge_factory, entry):
+    bridge, chat, _, coordinator = bridge_factory(entry, "accepted", read=False)
+    bridge.command_state.set_agent_enabled(False)
+
+    def model(**options):
+        chat.calls.append(options)
+        return {"kind": "history_answer", "text": "已经核对过了。"}
+
+    chat.call_chat_json = model
+    result = bridge(turn("之前约好什么时候出发？", mid="no-permission"))
+    assert result.agent_status == "blocked" and "已经核对过了" not in result.final_text
+    assert len(chat.calls) == 1 and not chat.calls[0].get("native_tools")
+    assert coordinator is None or not coordinator.list()
+
+
+def test_legacy_history_contract_cannot_be_satisfied_by_a_different_read():
+    from shinku.agent.loop import AgentDecision
+    from shinku.qq.query_grounding import retain_history_request, unverified_query_reason
+    from shinku.tools.invocation import ToolInvocation
+
+    context = {}
+    response = {"kind": "final", "text": "知道了。", "task_contract": {"requirements": [{"effect": "history_answer"}]}}
+    retain_history_request(context, response, AgentDecision.from_value(response))
+    wrong = AgentDecision.tool(ToolInvocation("query_search", {"query": "旧约定"}))
+    assert unverified_query_reason(context, wrong) == "chat_history_read_required"

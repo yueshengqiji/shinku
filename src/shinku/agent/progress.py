@@ -47,7 +47,7 @@ class ProgressLedger:
         self.stalled = stalled if type(stalled) is int and 0 <= stalled <= 1024 else 0
         self.events = []
 
-    def observe(self, invocation, envelope, *, progress_class, candidate_only=False, execution_event=None):
+    def observe(self, invocation, envelope, *, progress_class, candidate_only=False, execution_event=None, neutral_reason="", navigation_only=False):
         data = envelope.data or {}
         updates = data.get("state_updates", {})
         updates = updates if isinstance(updates, Mapping) else {}
@@ -61,7 +61,15 @@ class ProgressLedger:
             # branch. Timestamps, diagnostics and repeated prose are not motion.
             payload = {"status": envelope.status, "execution": execution_event}
         fingerprint = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
-        novel = fingerprint not in self.seen and bool(content or updates)
+        # 已覆盖的行切成较短范围会产生不同 JSON，但没有新增原文证据。
+        reused_read = invocation.name == 'workspace_read_lines' and updates.get('reused_read') is True
+        material = updates.get("material_read_receipt")
+        empty_lookup = (invocation.name == "task_material_read" and isinstance(material, Mapping)
+                        and material.get("matches") == [])
+        # 展开参数定义是导航。首次发现保持停滞计数，反复查询走普通无进展计数。
+        if navigation_only and envelope.status == 'ok' and updates.get('added'):
+            neutral_reason = 'tool_discovery'
+        novel = not (navigation_only or reused_read or empty_lookup) and fingerprint not in self.seen and bool(content or updates)
         self.seen[fingerprint] = None
         waiting = False
         if execution_event is not None:
@@ -78,10 +86,18 @@ class ProgressLedger:
             progress = mutation or (envelope.status == "ok" and novel and "browser_access" in updates.get("verified_effects", []))
         else:
             progress = novel
-        self.stalled = 0 if progress else self.stalled if waiting else self.stalled + 1
+        self.stalled = 0 if progress else self.stalled if waiting or neutral_reason else self.stalled + 1
+        # 进程退出状态由执行器核验；命令输出中的词不能覆盖实际错误类别。
+        problem = ""
+        if invocation.name == "private_shell" and execution_event and execution_event["kind"] == "execution_error":
+            problem = "command_failed"
+        elif envelope.status != "ok" or updates.get("http_status") in {403, 429}:
+            problem = obstacle(envelope)
         event = {"tool": invocation.name, "status": envelope.status, "new_evidence": novel and not candidate_only,
                  "verified_change": mutation, "progress": progress, "stalled": self.stalled,
-                 "fingerprint": fingerprint, "obstacle": obstacle(envelope) if envelope.status != "ok" or updates.get("http_status") in {403, 429} else ""}
+                 "fingerprint": fingerprint, "obstacle": problem}
+        if neutral_reason:
+            event["neutral_reason"] = neutral_reason
         self.events.append(event)
         if execution_event is not None:
             event.update(execution_event=execution_event["kind"], waiting=waiting)

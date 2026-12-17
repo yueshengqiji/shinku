@@ -39,6 +39,7 @@ const ui=id=>{if(!nodes.has(id))nodes.set(id,{dataset:{},textContent:'',innerHTM
 let pending,opened=[],confirm;
 const ctx={ui,labels:{modified:'修改'},renderSelection(){},activeWorkspaceId:'a',root:'/a',workspace(){return {path:ctx.root}},selectedWorkspace:'',refreshing:false,online:true,agent:{workbenchControls:true},opened:null,esc:String,
  status(t){ctx.statusText=t},afterDiscard(fn){confirm=fn},openFile(wid,path){opened.push({wid,path})},api(){return new Promise((r,j)=>pending={r,j})}};
+ctx.state=ctx; // 工作区工厂现在显式注入同一会话状态；以下仍执行原列表/迟到响应函数。
 vm.createContext(ctx);
 vm.runInContext(s.slice(s.indexOf(' async function refreshChanges()'),s.indexOf(" window.addEventListener('beforeunload'")),ctx);
 vm.runInContext(s.slice(s.indexOf(" ui('changed-files').addEventListener"),s.indexOf(' // 视图切换')),ctx);

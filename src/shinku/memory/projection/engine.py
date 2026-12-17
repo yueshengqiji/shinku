@@ -8,11 +8,15 @@ import time
 
 from .archive import ArchiveLocator
 from .contracts import Deadline, ProjectionView, digest
+from .continuity import source_catalog
+from .exchanges import historical_exchange
+from .recall_followup import asks_to_recheck
 from .semantics import SemanticProcessor
 from .sources import ProjectionSources
 from .view import admissible, entity_candidates, render, source_item, reference_answer_basis
 from .topics import TopicState
 from .. import retrieval_trace
+from ..context_sources import CONTEXT_SOURCE_REJECTION_REASONS
 
 
 def underspecified_reference(query, entities):
@@ -62,6 +66,21 @@ class ProjectionEngine:
         continuing = request.continuity_handles is not None
         model_retrieval = self.policy.retrieval_strategy == "model"
         anchor_rank, catalog_dependencies, catalog_reads = {}, (), 0
+        exchange_families = ()
+        source_reads = {"requested": 0, "rejected": 0, "reason_counts": {}}
+
+        def read_sources(handles, read_deadline):
+            """复用同次读取的原因；计数归本次投影，不追加查库或改变空槽处理。"""
+            batch = self.sources.read_checked(handles, request, read_deadline)
+            source_reads["requested"] += len(handles)
+            for row, reason in zip(batch.records, batch.reasons):
+                if row is None:
+                    # 原因只进入诊断，模型可见 gaps 保持原协议；未知码不泄露外部文本。
+                    code = reason if reason in CONTEXT_SOURCE_REJECTION_REASONS else "source_unavailable"
+                    counts = source_reads["reason_counts"]
+                    counts[code] = counts.get(code, 0) + 1
+                    source_reads["rejected"] += 1
+            return batch.records
 
         def stage(name, operation):
             stamp = time.monotonic()
@@ -83,7 +102,7 @@ class ProjectionEngine:
             attempted.update(handles)
             if not handles:
                 return
-            batch = self.sources.read(handles, request, deadline)
+            batch = read_sources(handles, deadline)
             for handle, row in zip(handles, batch):
                 if row is None:
                     view.gaps.append({"reason":"source_unavailable", "source_id":handle[0]})
@@ -108,11 +127,10 @@ class ProjectionEngine:
             anchors = stage("read_anchors", lambda: self.topics.read_anchors(request, deadline)) or ()
             anchor_rank = {h[0]: i for i, h in enumerate(anchors)}
             stage("anchor_validation", lambda: read(anchors))
-            from .continuity import source_catalog
             catalog = stage("source_catalog", lambda: source_catalog(self, request, deadline,
                 limit=max(0, self.policy.candidate_limit-len(attempted))))
             if catalog:
-                view.source_catalog, catalog_dependencies, catalog_reads = catalog
+                view.source_catalog, catalog_dependencies, catalog_reads, exchange_families = catalog
         dialogue = () if continuing else stage("dialogue_candidates", lambda: self.sources.dialogue(
             request, deadline, pairs=max(1, min(3, self.policy.source_limit // 2)),
             seconds=self.policy.recent_seconds, recent_limit=self.policy.recent_limit,
@@ -120,6 +138,28 @@ class ProjectionEngine:
         # Read before archive seeds can spend the entire candidate budget.
         stage("dialogue_read", lambda: read(dialogue))
         stage("seed_validation", lambda: read(()) if continuing else read(request.seed_handles))
+        exchange = ()
+        bridge_versions = ()
+
+        def read_exchange(handles, read_deadline):
+            # 尝试即计数，后续索引超时也不能退回已用候选预算。
+            nonlocal catalog_reads
+            catalog_reads += len(handles)
+            return read_sources(handles, read_deadline)
+
+        # 短追问本身不含主题，即使目录没有相关位置，仍可沿本会话上一组问答定位原文。
+        recheck = (model_retrieval and request.scope.startswith("private:") and "private:master" in request.allowed_scopes
+                   and asks_to_recheck(request.query))
+        if (exchange_families or recheck) and dialogue and not request.reply_message_ids and self.policy.source_limit >= 4:
+            remaining = self.policy.candidate_limit - len(attempted) - catalog_reads
+            exchange_deadline = Deadline(min(250, deadline.remaining * 1000))
+            result = stage("exchange_read", lambda: historical_exchange(self, request, exchange_deadline,
+                exchange_families, dialogue, records, remaining, read_exchange, recheck=recheck))
+            if result:
+                evidence, bridge = result
+                records.update((r.record_id, r) for r in evidence)
+                exchange = tuple(r.record_id for r in evidence)
+                bridge_versions = tuple((r.record_id, r.scope, r.metadata["source_version"]) for r in bridge)
         previous = None if continuing or model_retrieval else stage("topic_state", lambda: self.topics.continuation(request, deadline))
         parent_topic = None
         if previous:
@@ -143,7 +183,7 @@ class ProjectionEngine:
                 relevant_rank.update({h[0]:i for i,h in enumerate(handles)})
                 view.coverage.update(coverage)
                 view.gaps.extend(gaps)
-                view.coverage["candidate_reads_remaining"] = max(0, self.policy.candidate_limit-len(attempted))
+                view.coverage["candidate_reads_remaining"] = max(0, self.policy.candidate_limit-len(attempted)-catalog_reads)
                 stage("fused_source_read", lambda: read(handles))
         else:
             view.coverage.update(state="turn_sources_revalidated" if continuing else "recent_only",
@@ -162,7 +202,8 @@ class ProjectionEngine:
         # independent speakers and must not be merged by similarity.
         unique = []
         origins = set()
-        for row in records.values():
+        # 同一发言也可能先读到主人共享副本。已成对核对的本会话原件优先代表该发言。
+        for row in (*(records[rid] for rid in exchange), *records.values()):
             origin_scope = row.metadata.get("owner_source_scope", row.scope)
             origin_source = row.source_id.removeprefix("owner:") if row.metadata.get("owner_memory") else row.source_id
             key = (origin_scope, origin_source)
@@ -175,16 +216,22 @@ class ProjectionEngine:
         recent_ids = {r[0] for r in recent}
         # Retain relevant archive hits before unrelated recent noise, without
         # erasing the recent adjacent exchange on a follow-up.
-        unique.sort(key=lambda r:(continuity_rank.get(r.record_id, len(continuity_rank)),
+        # 紧邻对话后先放原始问答，再放可核验的材料清单，避免更早的寒暄耗尽正文预算。
+        priority_ids = [h[0] for h in dialogue[:2]] + list(exchange) if exchange else []
+        priority_rank = {rid: i for i, rid in enumerate(priority_ids)}
+        unique.sort(key=lambda r:(priority_rank.get(r.record_id, len(priority_rank)),
+                                 continuity_rank.get(r.record_id, len(continuity_rank)),
                                  dialogue_rank.get(r.record_id, len(dialogue_rank)),
                                  anchor_rank.get(r.record_id, len(anchor_rank)),
                                  r.record_id not in seeds,
                                  relevant_rank.get(r.record_id, self.policy.candidate_limit+1) if history_needed else 0,
                                  (r.record_id in recent_ids) if history_needed else False,
                                  -r.created_at, r.record_id))
-        if len(unique) > self.policy.source_limit:
-            view.gaps.append({"reason":"source_limit", "omitted_count":len(unique)-self.policy.source_limit})
-        selected = unique[:self.policy.source_limit]
+        # 提示来源契约最多 64 项；用用户原话找到旧问答时也给定位依据留出复核空间。
+        display_limit = min(self.policy.source_limit, 64-len(bridge_versions))
+        if len(unique) > display_limit:
+            view.gaps.append({"reason":"source_limit", "omitted_count":len(unique)-display_limit})
+        selected = unique[:display_limit]
         view.entities = [] if model_retrieval else entity_candidates(selected)
         pronoun = not model_retrieval and bool(re.search(r"她|他(?!们)|那个人|哪一个|哪个小", request.query))
         candidates = [e for e in view.entities if e["scope"] == request.scope]
@@ -228,7 +275,7 @@ class ProjectionEngine:
                 wanted = [locator_handles[rid] for rid in outcome.get("read_ids",[]) if rid in locator_handles]
                 if wanted:
                     try:
-                        extra = self.sources.read(tuple(wanted[:4]),request,Deadline(200))
+                        extra = read_sources(tuple(wanted[:4]), Deadline(200))
                         additions = [r for r in extra if r is not None and admissible(r,request)
                                      and r.record_id not in {s.record_id for s in selected}]
                         if any(r is None for r in extra):
@@ -247,8 +294,8 @@ class ProjectionEngine:
         # versions prevent late replies from resurrecting changed sources.
         final_deadline = Deadline(min(300, self.policy.retrieval_ms))
         try:
-            fresh = self.sources.read(tuple((r.record_id,r.scope,r.metadata["source_version"]) for r in selected),
-                                      request, final_deadline)
+            fresh = read_sources(tuple((r.record_id,r.scope,r.metadata["source_version"]) for r in selected),
+                                 final_deadline)
             if any(r is None for r in fresh):
                 view.gaps.append({"reason":"source_changed_during_projection"})
                 checkpoint = None
@@ -287,7 +334,7 @@ class ProjectionEngine:
         view.records = [source_item(r, dialogue=r.record_id in dialogue_rank) for r in selected]
         # 语义选择和最终原件校验已完成；从此处起，显示省略不能抹掉依赖。
         # 提示来源契约最多64项；目录与正文共同占用，不能显示后再静默丢掉依赖。
-        catalog_dependencies = catalog_dependencies[:max(0,64-len(selected))]
+        catalog_dependencies = tuple(dict.fromkeys((*bridge_versions, *catalog_dependencies)))[:max(0,64-len(selected))]
         catalog_ids = {h[0] for h in catalog_dependencies}
         view.source_catalog = [row for row in view.source_catalog if row['record_id'] in catalog_ids]
         view.source_dependencies = tuple(dict.fromkeys([
@@ -310,7 +357,11 @@ class ProjectionEngine:
             topic_saved = True
         except (sqlite3.Error, TimeoutError):
             view.gaps.append({"reason":"topic_state_write_failed"})
+        # 包含候选、语义补读和最终重验的槽位次数，不是唯一来源数；目录读取另有计数。
+        # 每次投影只增加一条固定词表计数事件，沿用既有追踪的截断与持久化边界。
+        retrieval_trace.observe("projection.source_reads", **source_reads)
         view.diagnostics = {"policy_version":self.policy.version, "stages_ms":stages,
+                            "source_reads":source_reads,
                             "elapsed_ms":round((time.monotonic()-started)*1000,3),
                             "semantic":slow_diag, "source_count":len(view.records),
                             "candidate_reads":len(attempted)+catalog_reads,

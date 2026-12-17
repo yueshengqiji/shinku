@@ -156,7 +156,7 @@ def capability_input_complete(session, kwargs):
             continue
         ranges = [(0, item['content_chars'] - item['omitted_chars'])]
         for receipt in receipts:
-            if receipt['reference'] != item['reference']:
+            if receipt['reference'] != item['reference'] or receipt.get('source') == 'host_material_field_reader':
                 continue
             if receipt.get('provided', True) or any(json.dumps(receipt, ensure_ascii=False) in text for text in prompts):
                 ranges.append((receipt['offset'], receipt['offset'] + receipt['returned_chars']))

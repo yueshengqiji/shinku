@@ -96,6 +96,50 @@ def test_failed_real_read_receipt_is_preserved_in_next_sdk_request(native_cases)
     assert "FileNotFoundError" in tools[0]["content"]
 
 
+def test_native_batch_pairs_duplicate_rejections_with_successful_reads(probe, tmp_path, monkeypatch):
+    """同批拒绝重复读取和执行新读取后，下一次真实 SDK 请求仍须携带完整回执。"""
+    (tmp_path / "outside.txt").write_text("untouched", encoding="utf-8")
+    captured = []
+
+    class MixedBatchFixture(probe.SDKFixture):
+        def __call__(self, request):
+            reply = super().__call__(request)
+            if len(self.payloads) > 2:
+                return reply
+            result = reply.json()
+            calls = result["choices"][0]["message"]["tool_calls"]
+            if len(self.payloads) == 1:
+                another = copy.deepcopy(calls[0])
+                another["id"] = "initial_second_read"
+                another["function"]["arguments"] = json.dumps({"path": str(self.root / "second.txt")})
+                calls.append(another)
+                self.first_batch = calls
+            else:
+                calls.insert(0, {**self.first_batch[0], "id": "duplicate_before_read"})
+                calls.append({**self.first_batch[1], "id": "duplicate_after_read"})
+            return type(reply)(200, json=result)
+
+    def runtime_factory(fixture, ledger):
+        captured.append(fixture)
+        return probe.ProbeRuntime(fixture, ledger)
+
+    monkeypatch.setattr(probe, "SDKFixture", MixedBatchFixture)
+    sample = probe.case("native_duplicate_batch", [
+        {"op": "read", "path": "spec.txt"}, {"op": "read", "path": "other.txt"}, probe.WRITE, probe.FINAL,
+    ], initial={"spec.txt": "first file", "second.txt": "second file", "other.txt": "fresh file"})
+    row = probe.run_case(sample, tmp_path / "run", TaskBudget(**probe.BATCH_LIMITS),
+                         runtime_factory=runtime_factory, native_tool_history=True)
+    assert row["task_success"], (row["status"], row["reason"])
+    assert row["tool_read_attempts"] == ["spec.txt", "second.txt", "other.txt"]
+    assert len(row["writes"]) == 1
+    messages = captured[0].payloads[2]["messages"]
+    tools = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
+    assert len(tools) == 5
+    for ident in ("duplicate_before_read", "duplicate_after_read"):
+        assert '"status": "error"' in tools[ident] and "duplicate_tool_call" in tools[ident]
+    assert "fresh file" in tools["call_fixture_1"]
+
+
 def test_material_tail_receipt_is_literal_on_wire_before_write(native_cases, probe):
     fixture = native_cases["captures"]["long_attachment_tail"]
     tools = [m for m in fixture.payloads[1]["messages"] if m["role"] == "tool"]

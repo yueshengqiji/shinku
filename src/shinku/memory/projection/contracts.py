@@ -7,6 +7,8 @@ import json
 import time
 from typing import Any, Mapping
 
+from ..configuration import boolean_value
+
 
 @dataclass(frozen=True)
 class ProjectionPolicy:
@@ -63,14 +65,17 @@ class ProjectionPolicy:
                 continue
             default = getattr(defaults, item.name)
             if isinstance(default, bool):
-                if str(raw).lower() not in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
-                    raise ValueError("invalid_projection_flag")
-                values[item.name] = str(raw).lower() in {"true", "1", "yes", "on"}
+                values[item.name] = boolean_value(raw, error=f"invalid_projection_flag:{item.name}")
             elif isinstance(default, int):
                 values[item.name] = int(raw)
             else:
-                values[item.name] = str(raw)
+                values[item.name] = str(raw).strip()
         return cls(**values)
+
+    @property
+    def model_retrieval(self) -> bool:
+        """工具、路由和来源重验共用策略门；预填 model 且未开启投影仍是旧路径。"""
+        return self.enabled and self.retrieval_strategy == "model"
 
     @property
     def version(self):

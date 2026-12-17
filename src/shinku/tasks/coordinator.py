@@ -36,6 +36,8 @@ class AgentTaskContinuation:
     handler: TaskHandler
     metadata: Mapping[str, Any] = field(default_factory=dict)
     on_cancel: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    # 宿主同作用域依赖；等待不占 worker，重启仍不反序列化/重放 handler。
+    wait_for: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -142,7 +144,7 @@ class AgentTaskCoordinator:
         with self._lock:
             if self._closed:
                 raise ValueError("task_processor_closed")
-            if sum(item.status == "queued" or self._active(item) for item in self._records.values()) >= self.max_pending_tasks:
+            if self._pending_count(reopening=identifier if allow_reopen else None) >= self.max_pending_tasks:
                 raise ValueError("task_queue_full")
             previous = self._records.get(identifier)
             history: list[dict[str, Any]] = []
@@ -215,12 +217,54 @@ class AgentTaskCoordinator:
             self._persist_record(record)
             raise
 
+    def _pending_count(self, *, reopening=None):
+        # 等待任务保留原队列名额。重启后重新派发它时复用这个名额。
+        return sum(1 for item in self._records.values()
+                   if item.status == "queued" or self._active(item) or
+                   (item.status == "blocked" and item.metadata.get("model_wait") and item.task_id != reopening))
+
+    def parked_model_tasks(self):
+        """只返回宿主挂起的模型决策；无须在每次探测时扫描业务账本正文。"""
+        with self._lock:
+            return [(r.task_id, r.profile_user_id, r.session_id, r.attempt, dict(r.metadata['model_wait']))
+                    for r in self._records.values() if r.status == 'blocked' and not r.cancel_requested
+                    and not r.worker_active and r.metadata.get('model_wait')]
+
+    def stop_model_wait(self, task_id, attempt, reason):
+        """接续核验失败后保留 blocked 审计，同时释放待唤醒名额。"""
+        with self._lock:
+            r = self._records.get(task_id)
+            if r and r.attempt == attempt and r.status == 'blocked' and r.metadata.pop('model_wait', None):
+                r.error = reason
+                r.handler = r.on_cancel = None
+                self._persist_record(r)
+
+    def wake_model_task(self, task_id, attempt):
+        """同一进程沿用原 handler 和检查点；重启后 handler 缺失，交由宿主重新鉴权。"""
+        with self._lock:
+            r = self._records.get(task_id)
+            if (self._closed or r is None or r.attempt != attempt or r.status != 'blocked'
+                    or r.cancel_requested or not r.handler or not r.metadata.get('model_wait')):
+                return False
+            r.metadata.pop('model_wait')
+            self._set_status(r, 'queued')
+            self._persist_record(r)
+            self._dispatch_record(r)
+            return True
+
     def get(self, task_id: str, *, profile_user_id: str = "", session_id: str = "") -> dict[str, Any] | None:
         with self._lock:
             record = self._records.get(str(task_id or "").strip())
             if record is None or not self._visible(record, profile_user_id, session_id):
                 return None
             return record.as_dict()
+
+    def worker_is_live(self, task_id: str, *, attempt: int, profile_user_id: str, session_id: str) -> bool:
+        """供长工具逐块检查取消和执行尝试，不为每次检查复制任务元数据。"""
+        with self._lock:
+            record = self._records.get(task_id)
+            return bool(record and self._visible(record, profile_user_id, session_id)
+                        and record.worker_active and record.attempt == attempt and not record.cancel_requested)
 
     def list(self, *, profile_user_id: str = "", session_id: str = "", limit: int = 50) -> list[dict[str, Any]]:
         count = max(1, min(200, int(limit or 50)))
@@ -259,6 +303,9 @@ class AgentTaskCoordinator:
                 finalize()
             except Exception:
                 pass  # Cancellation itself must not be undone by diagnostic cleanup.
+        with self._lock:
+            if not self._closed:
+                self._dispatch_dependents()
         return response
 
     def retry(self, task_id: str, *, profile_user_id: str = "", session_id: str = "") -> dict[str, Any]:
@@ -274,7 +321,7 @@ class AgentTaskCoordinator:
                 return {"ok": False, "reason": "fresh_continuation_required", "task": record.as_dict()}
             if record.handler is None:
                 return {"ok": False, "reason": "retry_handler_missing", "task": record.as_dict()}
-            if sum(item.status == "queued" or self._active(item) for item in self._records.values()) >= self.max_pending_tasks:
+            if self._pending_count() >= self.max_pending_tasks:
                 return {"ok": False, "reason": "task_queue_full"}
             self._set_status(record, "queued", allow_reopen=True)
             record.attempt += 1
@@ -398,14 +445,28 @@ class AgentTaskCoordinator:
                 record = self._records.get(task_id)
                 if record is None or record.attempt != attempt:
                     return
-                if isinstance(result, AgentTaskContinuation) and not cancel_event.is_set() and not self._closed:
+                dependencies = result.wait_for if isinstance(result, AgentTaskContinuation) else ()
+                if dependencies:
+                    if (len(dependencies) > 2 or task_id in dependencies or any(
+                        dep not in self._records or
+                        (self._records[dep].profile_user_id, self._records[dep].session_id) !=
+                        (record.profile_user_id, record.session_id) for dep in dependencies)):
+                        raise ValueError('task_dependency_scope_invalid')
+                parked = isinstance(result, AgentTaskContinuation) and bool(result.metadata.get('model_wait') or dependencies)
+                # 停机恰逢模型挂起时仍落盘检查点，不能落入普通返回值的 completed 分支。
+                if isinstance(result, AgentTaskContinuation) and not cancel_event.is_set() and (parked or not self._closed):
                     record.worker_active = False
                     record.handler = result.handler
                     record.on_cancel = result.on_cancel
                     record.metadata.update(copy.deepcopy(dict(result.metadata)))
-                    self._set_status(record, "queued")
+                    if dependencies:
+                        record.metadata['task_dependencies'] = list(dependencies)
+                    self._set_status(record, "blocked" if parked else "queued")
                     self._persist_record(record)
-                    self._dispatch_record(record)
+                    if parked:
+                        record.future = None
+                    else:
+                        self._dispatch_record(record)
                     return
                 if record.status == "canceled" or cancel_event.is_set():
                     record.cancel_requested = True
@@ -447,6 +508,26 @@ class AgentTaskCoordinator:
                 record.updated_at = record.finished_at
                 self._persist_record(record)
 
+        finally:
+            # 包含依赖先结束、父任务后挂起的竞态；在同一协调器锁内只派发一次。
+            with self._lock:
+                if not self._closed:
+                    self._dispatch_dependents()
+
+    def _dispatch_dependents(self):
+        for record in list(self._records.values()):
+            dependencies = record.metadata.get('task_dependencies')
+            if (not dependencies or record.status != 'blocked' or record.worker_active
+                    or record.cancel_requested or record.handler is None):
+                continue
+            if any((dep := self._records.get(identifier)) is not None and
+                   (dep.worker_active or dep.status == 'queued' or dep.status == 'blocked' and
+                    (dep.metadata.get('model_wait') or dep.metadata.get('task_dependencies'))) for identifier in dependencies):
+                continue
+            record.metadata.pop('task_dependencies', None)
+            self._set_status(record, 'queued', allow_reopen=True)
+            self._dispatch_record(record)
+
     def _initialize_store(self) -> None:
         assert self._state_path is not None
         self._state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -479,7 +560,8 @@ class AgentTaskCoordinator:
                 status = str(value.get("status") or "failed")
                 # 已退出worker的等待是持久挂起，不因重启变失败；在途批准线程
                 # 和运行任务仍按中断处理，禁止把丢失的执行线程伪装成可安全等待。
-                quiescent = status in {"waiting_user", "blocked"} and value.get("worker_active") is False
+                quiescent = (status in {"waiting_user", "blocked"} and value.get("worker_active") is False
+                             and not (value.get("metadata") or {}).get("task_dependencies"))
                 if status not in TERMINAL_WORKFLOW_STATUSES and not quiescent:
                     status = validate_workflow_transition(status, "failed")
                     value["status"] = status

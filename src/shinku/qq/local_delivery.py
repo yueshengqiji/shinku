@@ -20,6 +20,7 @@ class DesktopReplyDelivery:
         self.requester = requester
         self._pending = None
         self._done = False
+        self._closed = False
         self._lock = threading.Lock()
 
     def prepare(self, publication, dependencies):
@@ -27,8 +28,34 @@ class DesktopReplyDelivery:
             if self._pending is not None or self._done:
                 raise ValueError("desktop_publication_already_prepared")
             self._pending = (publication, dependencies)
+            closed = self._closed
+        if closed:
+            self.fail()
+            return QQAgentReply("failed", delivery_status="uncertain", reason="local_transport_failed")
         return QQAgentReply(publication.agent_status, final_text=publication.final_text,
-                            delivery_status="pending_local", reason=publication.reason)
+                            delivery_status="pending_local", reason=publication.reason,
+                            emotion=publication.emotion)
+
+    def pending_reply(self):
+        """队列工作线程只准备正文，HTTP 协程拿到同一正文后才可以确认送达。"""
+        with self._lock:
+            if self._done or self._pending is None:
+                return None
+            publication, _ = self._pending
+            return QQAgentReply(publication.agent_status, final_text=publication.final_text,
+                                delivery_status="pending_local", reason=publication.reason,
+                                emotion=publication.emotion)
+
+    def _expression_receipt(self, publication, *, ids=()):
+        if not publication.expression_id:
+            return
+        from .agent_call import scope_for_turn
+        try:
+            self.bridge.result_expression.archive.delivery(publication.expression_id,
+                scope=scope_for_turn(publication.turn)[0], receipt={
+                    "status": "sent" if ids else "uncertain", "sent": bool(ids), "message_ids": list(ids)})
+        except Exception:
+            self.bridge._trace(publication.trace_id, "result_expression_receipt", status="unknown")
 
     def confirm(self, returned_text):
         """确认本轮实际返回的正文；不接受客户端提供的发言或发送身份。"""
@@ -44,8 +71,10 @@ class DesktopReplyDelivery:
         receipt = QQDeliveryReceipt(returned_text, ids, 1, True, False, ())
         reply = QQAgentReply(publication.agent_status, final_text=returned_text, sent=True,
                             delivery_status="sent", reason=publication.reason,
-                            delivery=DeliveryResult(True, "sent", ids))
+                            delivery=DeliveryResult(True, "sent", ids),
+                            emotion=publication.emotion)
         try:
+            self._expression_receipt(publication, ids=ids)
             # 身份撤销后停止记忆写入/强化；已经发生的传输仍需如实终结会话。
             if self.requester in self.bridge.master_user_ids:
                 deps.accept_receipt(publication, receipt)
@@ -59,11 +88,13 @@ class DesktopReplyDelivery:
     def fail(self):
         """响应传输异常终结本轮，未知送达不得变成可跨渠道使用的发言。"""
         with self._lock:
+            self._closed = True
             if self._done or self._pending is None:
                 return
             publication, deps = self._pending
             self._done, self._pending = True, None
         reply = QQAgentReply("failed", delivery_status="uncertain", reason="local_transport_failed")
+        self._expression_receipt(publication)
         deps.trace(publication.trace_id, "local_delivery", status="uncertain")
         self.bridge.trace_store.finish(publication.trace_id, reply=reply)
         self.bridge._conversation_finish(publication.trace_id, reply)

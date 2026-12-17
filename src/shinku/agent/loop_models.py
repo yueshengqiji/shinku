@@ -29,6 +29,7 @@ class AgentLoopDependencies:
     max_consecutive_observations: Callable[[], int]
     max_source_discovery_calls: Callable[[], int]
     sliced: Callable[[], bool]
+    global_round_limit: Callable[[], int | None]
     checkpoint: Callable[[], AgentRunCheckpoint | None]
     set_checkpoint: Callable[[AgentRunCheckpoint], None]
     new_state: Callable[..., AgentState]
@@ -42,6 +43,7 @@ class AgentLoopDependencies:
     progress_class: Callable[[ToolInvocation], str]
     is_source_discovery: Callable[[str], bool]
     execute_and_record: Callable[..., ToolResultEnvelope]
+    execute_read_batch: Callable[..., Any]
 
 
 @dataclass

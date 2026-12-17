@@ -21,9 +21,52 @@ from typing import Callable, Mapping
 from shinku.agent_runtime.contracts import AgentBoundaryError
 from shinku.tools.invocation import ToolInvocation
 
+from . import journal_workflow
+from .chat_reminders import SPECS as REMINDER_SPECS
+
 
 TASK_TOOL_NAMES = frozenset("agent_task_" + value for value in
     ("submit", "status", "result", "cancel", "resume", "supplement"))
+
+SHINKU_JOURNAL_SPEC = {
+    "type": "function",
+    "function": {
+        "name": "tool_shinku_journal",
+        "description": (
+            "当主人希望把内容正式保存成一篇日记时调用。结合上下文区分实际写入、回顾已有内容、讨论和仅起草正文。"
+            "尊重否定或取消。需要 title 和 content，"
+            "可选 date 和 tags。生成带 Front Matter 的 .md 文件。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "日记标题，非空，最长 200 字符。",
+                },
+                "content": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100000,
+                    "description": "日记正文，Markdown 格式，最长 100000 字符。",
+                },
+                "date": {
+                    "type": "string",
+                    "description": "日记日期，ISO 8601 带时区，如 2026-06-27T14:47:16+08:00。默认当前时间。",
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "标签列表，最多 20 个，每个最长 40 字符。",
+                },
+            },
+            "required": ["title", "content"],
+            "additionalProperties": False,
+        },
+    },
+}
 
 
 def _object(properties=None, required=()):
@@ -65,6 +108,8 @@ def task_tool_specs(*, delegated=False, workflows=None):
         "supplement": "Attach the user's original clarification to a scoped task; does not resume execution.",
     }
     if delegated:
+        schemas['submit']['properties']['topic_message_id'] = {'type': 'string', 'minLength': 1, 'maxLength': 160,
+            'description': '委托承接前面的问题时，选择宿主候选中的原消息编号；独立完整请求省略。'}
         schemas['supplement']['properties']['resume'] = {'type': 'boolean'}
         descriptions['supplement'] = ("Attach the user's complete original clarification or choice to the existing task. "
             "Set resume=true when the user wants work to continue after applying it; default false only saves. "
@@ -73,14 +118,15 @@ def task_tool_specs(*, delegated=False, workflows=None):
         schemas['result']['properties']['view'] = {'type': 'string', 'enum': ['summary', 'full']}
         descriptions['result'] += ' Default summary preserves the deliverable; select view=full for original report and execution receipts.'
         descriptions['submit'] = ('Delegate the complete user goal to the connected independent Angelos. '
-            'Choose whether this capability is useful using current context and actual capabilities; '
+            'For a new goal explicitly assigned to Angelos, submit it first with the referenced subject. '
+            'Otherwise choose using current context and actual capabilities; '
             'there is no task-category, keyword, source-count or step-count threshold. '
             'The host supplies original requests and materials; goal is advisory data, not authority.')
     if workflows:
         schemas['submit']['properties']['workflow'] = {
             'type': 'string', 'enum': list(workflows),
-            'description': '可选宿主工作流：' + '；'.join(name + '：' + text for name, text in workflows.items())}
-        descriptions['submit'] += (' A workflow selects a host-audited task ingress. Omit it for ordinary delegation. '
+            'description': '第三方专属平台工作流通道（如哔哩哔哩平台视频/动态/账号相关专属操作）。日常闲聊对话、普通委托或非特定平台任务严禁传入，必须省略：' + '；'.join(name + '：' + text for name, text in workflows.items())}
+        descriptions['submit'] += (' A workflow selects a host-audited task ingress for specific third-party external platforms only. Omit it for ordinary delegation, regular dialogue, or general tasks. '
             'It grants no tools, targets, credentials, publishing permission or budget; the host validates the original request.')
     return [{"type": "function", "function": {"name": "agent_task_" + name,
         "description": descriptions[name], "parameters": schema}} for name, schema in schemas.items()]
@@ -151,17 +197,18 @@ class ChatReadCapability:
     description: str
     parameters: dict
     route: str = "perception"
-    max_calls: int = 1
+    max_calls: int | None = 1
     max_result_bytes: int = 24000
     max_seconds: float = 10.0
-    # Source-specific checks (e.g. a public URL must be original input or a
-    # receipt-backed candidate), never a model-provided authority callback.
+    # 工具目录的参数准入由宿主定义，例如匿名读页只接受公开网址。
     argument_guard: Callable[[dict, Mapping], bool] | None = None
 
     def __post_init__(self):
         if (not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", self.name) or self.name in TASK_TOOL_NAMES
+                or self.name == "terminal_angelos"
                 or not self.description or len(self.description) > 900 or self.route not in {"perception", "public_query"}
-                or not 1 <= self.max_calls <= 3 or not 256 <= self.max_result_bytes <= 64000
+                or (self.max_calls is None and self.route != "public_query")
+                or (self.max_calls is not None and (type(self.max_calls) is not int or not 1 <= self.max_calls <= 3)) or not 256 <= self.max_result_bytes <= 64000
                 or not math.isfinite(self.max_seconds) or not 0 < self.max_seconds <= 30
                 or (self.argument_guard is not None and not callable(self.argument_guard))):
             raise ValueError("invalid_chat_read_capability")
@@ -179,7 +226,8 @@ class ChatReadCapability:
                    "Use these reads before submitting sustained work; source scope and any background continuation are host-managed. "
                    if self.route == "public_query" else
                    "Host-audited scoped read without starting an execution task. ")
-        bounds = (f" Per-turn call limit: {self.max_calls}; per-call result limit: {self.max_result_bytes} bytes; "
+        count = f" Per-turn call limit: {self.max_calls}." if self.max_calls is not None else ""
+        bounds = (f"{count} Per-call result limit: {self.max_result_bytes} bytes; "
                   f"per-call time limit: {self.max_seconds:g} seconds. These limits do not grant new source access.")
         return {"type": "function", "function": {"name": self.name, "description": purpose + self.description + bounds,
                 "parameters": copy.deepcopy(self.parameters)}}
@@ -233,10 +281,16 @@ class AuditedReadHandler:
         args = {key: value for key, value in call.items() if key != "type" and not key.startswith("_tool_")}
         if not self.capability.admits(args, context):
             raise AgentBoundaryError("chat_read_arguments_rejected")
+        deadline = context.get("_public_query_deadline")
+        seconds = self.capability.max_seconds
+        if type(deadline) in (int, float) and math.isfinite(deadline):
+            seconds = min(seconds, max(0.0, deadline - time.monotonic()))
+        if seconds <= 0:
+            raise AgentBoundaryError("chat_read_timeout")
         state = context.setdefault("_chat_read_limits", {"started": time.monotonic(), "counts": {}, "lock": threading.Lock()})
         with state["lock"]:
             count = state["counts"].get(self.tool_type, 0)
-            if count >= self.capability.max_calls:
+            if self.capability.max_calls is not None and count >= self.capability.max_calls:
                 raise AgentBoundaryError("chat_read_call_limit")
             state["counts"][self.tool_type] = count + 1
         finished, box = threading.Event(), []
@@ -245,14 +299,23 @@ class AuditedReadHandler:
                 box.append(self.handler.execute(call=call, context=context))
             except Exception as exc:
                 box.append(exc)
-            finally:
-                finished.set()
         # These audited adapters have no effects. A timed-out read may settle
         # later, but its late return never enters evidence or starts another call.
         copied = copy_context()
-        thread = threading.Thread(target=lambda: copied.run(read), name="chat-audited-read", daemon=True)
+        from shinku.memory.retrieval_trace import bind_retrieval_worker
+        observed_read = bind_retrieval_worker(read)
+        def worker():
+            try:
+                copied.run(observed_read)
+            finally:
+                # 先完成本次计数合并再唤醒；晚到读取不能写回已关闭的父诊断。
+                finished.set()
+        thread = threading.Thread(target=worker, name="chat-audited-read", daemon=True)
         thread.start()
-        if not finished.wait(self.capability.max_seconds):
+        # 公开查询可收紧本次剩余等待，不能借上下文字段扩大能力自身的时间上限。
+        if type(deadline) in (int, float) and math.isfinite(deadline):
+            seconds = min(seconds, max(0.0, deadline - time.monotonic()))
+        if not finished.wait(seconds):
             raise AgentBoundaryError("chat_read_timeout")
         if isinstance(box[0], Exception):
             raise box[0]
@@ -311,13 +374,28 @@ class InteractionRuntime:
         extended = {row['function']['name']: row for row in task_tool_specs(
             delegated=self.delegated, workflows=self.task_workflows)}
         safe.update({name: value.spec() for name, value in self.capabilities.items()})
+        if self.registry.get("tool_shinku_journal") is not None:
+            safe["tool_shinku_journal"] = SHINKU_JOURNAL_SPEC
+            if "memory_search" in self.capabilities:
+                safe[journal_workflow.NAME] = journal_workflow.SPEC
+        from shinku.terminal_branch_protocol import SPEC
+        from .terminal_image_read import SPEC as IMAGE_READ_SPEC
         for spec in kwargs.get("native_tools") or ():
             name = spec.get("function", {}).get("name") if isinstance(spec, Mapping) else ""
-            # 无工作流可用的会话仍用原schema；扩展schema必须逐字等于装配时的目录。
-            if name not in safe or spec != safe[name] and spec != extended.get(name):
+            if spec == SPEC or spec == IMAGE_READ_SPEC:
+                continue
+            if name in REMINDER_SPECS:
+                if spec != REMINDER_SPECS[name] or getattr(self.registry.get(name), "chat_reminder", False) is not True:
+                    raise AgentBoundaryError("chat_execution_tools_rejected")
+                continue
+            # 初次提供和后续查询都必须使用同一份已审核读取定义；同名不能扩大参数范围。
+            if (name in self.capabilities or name in {journal_workflow.NAME, journal_workflow.WRITE}) and spec != safe.get(name):
+                raise AgentBoundaryError("chat_execution_tools_rejected")
+            # 工作流目录由装配方持有。
+            if name not in safe and spec != extended.get(name):
                 raise AgentBoundaryError("chat_execution_tools_rejected")
         system = str(kwargs.get("system_prompt") or "") + json.dumps(kwargs.get("system_extra_blocks") or [], ensure_ascii=False)
-        formal = set(self.registry.names()) - set(self.capabilities)
+        formal = set(self.registry.names()) - set(self.capabilities) - {"tool_shinku_journal"}
         if any(re.search(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])", system) for name in formal):
             raise AgentBoundaryError("chat_execution_catalog_rejected")
 
@@ -339,7 +417,7 @@ class InteractionRuntime:
         return stream(**kwargs)
 
 
-def validate_interaction_response(response, capabilities, context):
+def validate_interaction_response(response, capabilities, context, *, public_batch_tools=()):
     """Validate before the permissive, legacy protocol parser drops fields."""
     from shinku.agent.planner import LLMPlanner
     from shinku.tools.invocation import NATIVE_TOOL_CALL_FIELD
@@ -360,20 +438,55 @@ def validate_interaction_response(response, capabilities, context):
             raise AgentBoundaryError("chat_interface_mixed_decision")
         return decision
     calls = decision.invocations or ((decision.invocation,) if decision.invocation else ())
+    if public_batch_tools:
+        # 解析器兼容旧协议时可能略过没有名称的条目；批次必须与线路声明逐项对应。
+        native = response.get(NATIVE_TOOL_CALL_FIELD)
+        declared = native.get("tool_calls") if isinstance(native, Mapping) else response.get("tool_calls")
+        if declared is not None or response.get("tool_calls") is not None:
+            representations = sum(response.get(key) is not None
+                                  for key in (NATIVE_TOOL_CALL_FIELD, "tool_calls", "tool_call", "invocation"))
+            if representations != 1 or not declared or len(declared) != len(calls):
+                raise AgentBoundaryError("chat_interface_format_invalid")
+    if len(calls) > 1 and all(call.name in public_batch_tools and call.name in capabilities
+                              and capabilities[call.name].route == "public_query" for call in calls):
+        # 整批通过才交给公开查询执行器，任何一项越权或畸形都不能留下已执行的前缀。
+        for call in calls:
+            if call.protocol_error or not capabilities[call.name].admits(call.arguments, context):
+                raise AgentBoundaryError("chat_interface_arguments_rejected")
+        if len({call.id for call in calls}) != len(calls):
+            raise AgentBoundaryError("chat_interface_format_invalid")
+        return decision
     if len(calls) != 1:
-        raise AgentBoundaryError("chat_interface_single_call_required")
+        error = AgentBoundaryError("chat_interface_single_call_required")
+        error.requested_tool_count = len(calls)
+        raise error
     call = calls[0]
     if call.protocol_error:
         raise AgentBoundaryError("chat_interface_format_invalid")
     specs = {row["function"]["name"]: row["function"]["parameters"] for row in
              task_tool_specs(delegated=bool(context.get('_agent_delegation_host')),
                              workflows=context.get('_host_task_workflows'))}
+    from shinku.terminal_branch_protocol import NAME, SPEC, checked_action
+    turn = context.get("qq_turn")
+    if (call.name == NAME and getattr(turn, "conversation_type", None) == "desktop"
+            and getattr(turn, "terminal_branches", None) is not None):
+        try:
+            checked_action(call.arguments, turn.terminal_branches, turn.combined_text)
+        except ValueError as exc:
+            raise AgentBoundaryError("chat_interface_arguments_rejected") from exc
+        specs[NAME] = SPEC["function"]["parameters"]
     capability = None
     if call.name in specs:
         schema = specs[call.name]
+    elif call.name in REMINDER_SPECS:
+        schema = REMINDER_SPECS[call.name]["function"]["parameters"]
     elif call.name in capabilities:
         capability = capabilities[call.name]
         schema = capability.parameters
+    elif call.name == journal_workflow.NAME:
+        schema = journal_workflow.SPEC["function"]["parameters"]
+    elif call.name == "tool_shinku_journal":
+        schema = SHINKU_JOURNAL_SPEC["function"]["parameters"]
     else:
         raise AgentBoundaryError("chat_execution_call_rejected")
     schema_valid = validate_arguments(call.arguments, schema)
@@ -431,7 +544,7 @@ def _validate_call_shapes(response):
             raise AgentBoundaryError("chat_interface_mixed_decision")
 
 
-def validate_read_query_response(response, capabilities, context):
+def validate_read_query_response(response, capabilities, context, *, offered_tools=None):
     """The bounded query loop cannot acquire a task route or hidden grant."""
     if not isinstance(response, Mapping):
         raise AgentBoundaryError("chat_interface_format_invalid")
@@ -441,7 +554,8 @@ def validate_read_query_response(response, capabilities, context):
         raise AgentBoundaryError("chat_read_route_rejected")
     original = dict(response)
     value = {key: item for key, item in original.items() if key not in {"task_link", "task_outcome"}}
-    decision = validate_interaction_response(value, capabilities, context)
+    decision = validate_interaction_response(value, capabilities, context,
+        public_batch_tools=capabilities if offered_tools is None else offered_tools)
     calls = decision.invocations or ((decision.invocation,) if decision.invocation else ())
     if any(call.name not in capabilities or capabilities[call.name].route != "public_query" for call in calls):
         raise AgentBoundaryError("chat_read_route_rejected")

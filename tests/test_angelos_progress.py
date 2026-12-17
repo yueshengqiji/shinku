@@ -13,7 +13,7 @@ from shinku.agent_runtime.demo import demo_service, demo_request
 from shinku.angelos.app import create_angelos_app
 from shinku.angelos.host import ServiceHost
 from shinku.angelos.permissions import PermissionControls
-from shinku.angelos.progress_view import project
+from shinku.angelos.progress_view import project, read_progress
 from shinku.angelos.runtime_view import AngelosRuntime, ReasoningView
 
 
@@ -48,6 +48,45 @@ def test_tools_attempt_scope_and_receipt_are_distinct_from_completion():
     assert len(p['events']) == 2 and p['phase'] == 'tool'
     assert 'SECRET COMMAND' not in str(p) and '完成' not in str(p)
     assert '/workspace/' not in str(p) and 'sample.py' in str(p)
+
+
+@pytest.mark.parametrize('reader_kind', ['legacy', 'task_aware', 'failed'])
+def test_commentary_versions_and_reader_errors_keep_verified_events(monkeypatch, reader_kind):
+    task, view = sample()
+    task['tool_calls'] = [receipt('workspace_apply_patch')]
+    calls = []
+    updates = {'rows': [{'id': 'u1', 'text': '已经完成这一步的核对。'}], 'omitted': 0}
+    host = SimpleNamespace(requester='owner',
+        service=SimpleNamespace(_lock=threading.RLock(), _get=lambda *_: task, _grant=lambda *_: None),
+        port=lambda _: SimpleNamespace(status=lambda _: view),
+        reasoning_view=SimpleNamespace(activity=lambda _: None))
+
+    def legacy(bound_host, task_id):
+        calls.append((bound_host, task_id))
+        return updates
+
+    def task_aware(bound_host, task_id, *, task):
+        calls.append((bound_host, task_id, task))
+        if reader_kind == 'failed':
+            raise TypeError('fixture reader failed after accepting the signature')
+        return updates
+
+    monkeypatch.setattr('shinku.angelos.commentary.read_updates',
+                        legacy if reader_kind == 'legacy' else task_aware)
+    result = read_progress(host, 'c', {'task_id': 'a'})
+    assert result['available'] is True and result['active'] is True
+    assert result['version'] == task['revision'] and len(result['events']) == 1
+    assert result['events'][0]['source'] == 'executor'
+    expected = (host, 'a') if reader_kind == 'legacy' else (host, 'a', task)
+    assert calls == [expected]  # 内部 TypeError 也只调用一次。
+    if reader_kind == 'failed':
+        assert result['updates'] == {'rows': [], 'omitted': 0, 'reason': 'commentary_unavailable'}
+    else:
+        assert result['updates'] == updates
+    notice = read_progress(host, 'c', {'task_id': 'a', 'context_usage': {
+        'request_status': 'summary_transport_deferred', 'transport_deferral_id': 'fixture'}})
+    assert any(row['id'] == 'summary-transport:fixture' and '沿用上一份摘要' in row['text']
+               for row in notice['updates']['rows'])
 
 
 @pytest.mark.parametrize('status', ['failed', 'canceled', 'completed', 'unverified', 'unknown'])
@@ -89,7 +128,7 @@ def test_runtime_call_activity_is_bound_and_cleared_after_exception():
     assert view.activity('task') is None
 
 
-def test_http_live_progress_tracks_actual_model_tool_and_completion(tmp_path):
+def test_http_live_progress_tracks_actual_model_tool_and_completion(tmp_path, monkeypatch):
     service, tool, runtime = demo_service(tmp_path)
     host = ServiceHost(service, permissions=PermissionControls(tmp_path/'permission.json', default='aleph'))
     entered, release = threading.Event(), threading.Event()
@@ -132,6 +171,24 @@ def test_http_live_progress_tracks_actual_model_tool_and_completion(tmp_path):
             live = client.get(endpoint+'/tools/'+turn['id']).json()['activity']['progress']
             assert live['phase'] == 'tool' and live['active']
             assert not tool.path.exists()
+            exact = endpoint + '/turns/' + turn['id']
+            initial = client.get(exact).json()
+            progress = initial['turn']['live_progress']
+            assert progress['active'] and progress['events']
+
+            def unavailable(host, task_id):
+                raise RuntimeError('fixture commentary temporarily unavailable')
+
+            with monkeypatch.context() as scoped:
+                scoped.setattr('shinku.angelos.commentary.read_updates', unavailable)
+                polled = client.get(exact, params={
+                    'if_epoch': initial['epoch'], 'if_revision': initial['revision'],
+                }).json()
+            assert polled['unchanged'] is True
+            progress = polled['observation']['live_progress']
+            assert progress['available'] and progress['active'] and progress['phase'] == 'tool'
+            assert progress['events'] == initial['turn']['live_progress']['events']
+            assert progress['updates']['reason'] == 'commentary_unavailable'
             tool_release.set()
             deadline = time.monotonic()+5
             while time.monotonic() < deadline:
@@ -160,3 +217,50 @@ def test_progress_distinguishes_search_and_background_process_receipts():
     task['tool_calls'][-1]['data']['state_updates']['execution_session'] = {'status': 'completed', 'returncode': 1}
     p = project(task, view)
     assert '退出码 1' in p['events'][-1]['text'] and '成功' not in p['events'][-1]['text']
+
+
+def test_failed_shell_shows_actual_workdir_in_progress_and_receipt():
+    task, view = sample()
+    failed = receipt('private_shell', status='error', arguments={'cwd':'/stale/request'},
+                     data={'state_updates': {'execution_session': {
+                         'status':'failed', 'cwd':'/workspace/actual', 'returncode':2}}})
+    task['tool_calls'] = [failed]
+    result = project(task, view)
+    assert '退出码 2 · 工作目录 /workspace/actual' in result['events'][-1]['text']
+    assert result['snapshot']['last_receipt']['path'] == '/workspace/actual'
+    failed['executed'] = False
+    result = project(task, view)
+    assert '工作目录' not in result['events'][-1]['text']
+    assert 'path' not in result['snapshot']['last_receipt']
+
+
+def test_shell_poll_scope_error_survives_receipt_projection_and_legacy_replay():
+    from shinku.agent.loop import AgentLoop, AgentState
+    from shinku.tools.execution import result_to_envelope
+    from shinku.tools.invocation import ToolInvocation
+
+    task, view = sample()
+    invocation = ToolInvocation(name='private_shell', arguments={'action': 'poll'}, id='query')
+    envelope = result_to_envelope(invocation=invocation, result={
+        'followup_context': '私用工具没有完成：shell_session_not_in_task',
+        'state_updates': {'private_tool_error': True}})
+    loop = AgentLoop(planner=None, handlers={})
+    state = AgentState()
+    loop._record_tool_result(state, [], invocation, envelope, context={'agent_task_state': task})
+    task['tool_calls'] = state.tool_calls
+    call = state.tool_calls[0]
+    call['material_reference'] = {'reference': 'fixture'}
+    def text(original):
+        return project(task, view, original=original)['events'][0]['text']
+
+    expected = '查看命令进展：命令会话不属于本次任务（shell_session_not_in_task）'
+    assert text(lambda _: pytest.fail('新回执无需读原件')) == expected
+    del call['shell_session_scope_denied']
+    old = {'execution_status': 'error', 'state_updates': envelope.data['state_updates'],
+           'feedback': envelope.model_feedback}
+    assert text(lambda _: old) == expected
+    for unavailable in (None, {**old, 'state_updates': {}},
+                        {**old, 'feedback': '命令输出中提到 shell_session_not_in_task'}):
+        assert text(lambda _: unavailable) == '查看命令进展：执行报错'
+    call['status'] = 'ok'
+    assert '不属于' not in text(lambda _: pytest.fail('成功回执不应查询错误原件'))

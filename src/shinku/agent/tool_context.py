@@ -1,6 +1,6 @@
 """工具回执的模型视图；只在首次追加原生消息时生成，不修改宿主原件。
 
-当前仅处理带执行会话、stdout/stderr 及对应可读块的命令结果。短输出去重；
+已知工作区JSON结果按结构投影，带执行会话的命令结果按stdout/stderr适配。短输出去重；
 长输出只有在材料会话确认原件可补读后才展示首尾，避免破坏缓存前缀或丢失证据。
 权限、执行效果及完成判定仍使用原 envelope，不能使用此处的摘录代替验收。
 """
@@ -27,11 +27,23 @@ def _excerpt(text, limit):
         return text, None
     head = limit // 2
     stop = len(text) - (limit - head)
+    # 预算内已有换行时保留完整行；超长单行保持字符摘录，偏移按实际边界计算。
+    head_break = text.rfind('\n', 0, head)
+    tail_break = text.find('\n', stop)
+    if head_break >= 0:
+        head = head_break + 1
+    if 0 <= tail_break < len(text) - 1:
+        stop = tail_break + 1
     return text[:head] + f'\n[省略 {stop-head} 字符；需要时按引用补读，不能据摘录断言不存在其他结果]\n' + text[stop:], (head, stop)
 
 
 def model_tool_content(envelope, call, material_session=None):
-    """生成一次性展示副本；非命令工具及材料补读回执保持原协议逐字呈现。"""
+    """生成一次性展示副本；已知工作区结果与命令分别适配，材料补读保持原协议。"""
+    from .tool_projection import structured_tool_content, INLINE_BODY_CHARS, INLINE_TOKENS
+    from shinku.llm.context_budget import estimate_text_tokens
+    structured = structured_tool_content(envelope, call, material_session)
+    if structured is not None:
+        return structured
     data = envelope.data
     updates = data.get('state_updates') if isinstance(data, Mapping) else None
     session = updates.get('execution_session') if isinstance(updates, Mapping) else None
@@ -48,11 +60,19 @@ def model_tool_content(envelope, call, material_session=None):
     # 不按任意子串替换，避免短 stdout 意外吞掉错误说明或状态字段。
     if feedback.count(matched) != 1:
         return feedback + '\n\n[host receipt]\n' + _json({'status': envelope.status, 'data': data})
+    # 仅适配已执行且输出块匹配的命令；拒绝/未知结构仍原样返回。
+    # 提示是展示层的元数据解释，原回执和验收器保持原义。
+    from .shell_receipts import shell_receipt_guidance
+    guidance = shell_receipt_guidance(updates)
+    if guidance:
+        feedback = '[shell receipt guidance]\n' + _json(guidance) + '\n' + feedback
     feedback = feedback.replace(matched, block, 1)
     view = copy.deepcopy(data)
     for key in ('stdout', 'stderr'):
         del view['state_updates'][key]
     lossless = feedback + '\n\n[host receipt]\n' + _json({'status': envelope.status, 'data': view})
+    if len(stdout) + len(stderr) <= INLINE_BODY_CHARS and estimate_text_tokens(lossless) <= INLINE_TOKENS:
+        return lossless
     retained = None
     lookup = getattr(material_session, 'retained_tool_output', None)
     if len(stdout) + len(stderr) > PREVIEW_CHARS and callable(lookup):
@@ -80,7 +100,8 @@ def model_tool_content(envelope, call, material_session=None):
                 left = len(_json(text[:omitted[0]])[1:-1])
                 right = len(_json(text[:omitted[1]])[1:-1])
                 projection['omitted_ranges'][key] = {'offset': start + left, 'length': right-left,
-                    'omitted_output_chars': omitted[1]-omitted[0]}
+                    'omitted_output_chars': omitted[1]-omitted[0],
+                    'next_read': {'field': key, 'offset': omitted[0]}}
         # 不能只确认“还能读一次”：剩余额度必须足以补回本次所有省略段。
         # 后续其他读取仍消费原累计预算，此处不预占、不重置，也不放宽授权。
         spans = projection['omitted_ranges'].values()

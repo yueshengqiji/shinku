@@ -24,7 +24,7 @@ from .task_interaction import execution_metadata_runtime
 @dataclass(frozen=True)
 class ForegroundQueryPolicy:
     enabled: bool = False
-    max_tools: int = 3
+    max_tools: int | None = None
     max_seconds: float = 8.0
     max_rechecks: int = 1
     runtime_meters_budget: bool = True
@@ -32,14 +32,14 @@ class ForegroundQueryPolicy:
 
     def __post_init__(self):
         if (type(self.enabled) is not bool or type(self.runtime_meters_budget) is not bool
-                or type(self.max_tools) is not int or not 1 <= self.max_tools <= 3
+                or (self.max_tools is not None and (type(self.max_tools) is not int or self.max_tools < 1))
                 or type(self.max_rechecks) is not int or not 1 <= self.max_rechecks <= 2
                 or type(self.max_seconds) not in (int, float) or not math.isfinite(self.max_seconds)
                 or not 0 < self.max_seconds <= 30 or not callable(self.clock)):
             raise ValueError("invalid_foreground_query_policy")
 
     def reached(self, count, started):
-        return count >= self.max_tools or self.clock() - started >= self.max_seconds
+        return (self.max_tools is not None and count >= self.max_tools) or self.clock() - started >= self.max_seconds
 
 
 class BudgetedQueryRuntime:
@@ -168,7 +168,7 @@ def _review(bridge, run):
 def _legal_next(run, next_ids, ledger):
     counts = run.context.get("_chat_read_limits", {}).get("counts", {})
     handlers = {name: handler for name, handler in run.handlers.items()
-        if counts.get(name, 0) < handler.capability.max_calls}
+        if handler.capability.max_calls is None or counts.get(name, 0) < handler.capability.max_calls}
     if ledger is None:
         return any(identifier.removeprefix("capability:") in handlers
             for identifier in next_ids if identifier.startswith("capability:"))

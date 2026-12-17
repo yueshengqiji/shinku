@@ -177,18 +177,73 @@ def export_query_result(*, scope, request, route, status, completion, calls=(),
     return seal_result(payload)
 
 
-def capture_query_result(context, turn, reply, envelopes, *, route, answer_evidence=None):
+def capture_query_result(context, turn, reply, envelopes, *, route, answer_evidence=None, partial_answer_hash="",
+                         failed_image_count=None):
     """Export existing read-only receipts after actual host delivery."""
     context["agent_query_result"] = build_query_result(context, turn, envelopes, route=route,
         status=reply.agent_status, reason=reply.reason, text=reply.final_text,
-        answer_evidence=answer_evidence, delivery_status=reply.delivery_status, sent=reply.sent)
+        answer_evidence=answer_evidence, delivery_status=reply.delivery_status, sent=reply.sent,
+        partial_answer_hash=partial_answer_hash, failed_image_count=failed_image_count)
+
+
+def image_query_failure_report(reason, image_count):
+    """根据本次请求和传输回执生成可直接送达的说明；收图不代表识别或答题成功。"""
+    if type(image_count) is not int or image_count < 0:
+        return None
+    if reason == "public_query_model_call_timeout":
+        message = "整理答案时超时了。"
+    elif reason in {"public_query_model_call_failed", "public_query_model_error"}:
+        message = "这次没能整理出答案。"
+    else:
+        return None
+    if image_count:
+        message = "图收到了，" + message
+    return {"source": "host_image_query_failure", "text": message,
+            "model_image_count": image_count, "is_fact_evidence": False}
+
+
+def query_progress_text(reason, envelopes):
+    """仅从本轮成功的公开正文和 HTTP 错误回执生成进展；网址只展示站名，避免泄露参数。"""
+    from urllib.parse import urlsplit
+    import re
+    if reason not in {"public_query_time_budget_exhausted", "public_query_review_time_insufficient"}:
+        return ""
+    hosts, errors = [], []
+    read = False
+    for envelope in envelopes:
+        data = envelope.data if isinstance(envelope.data, Mapping) else {}
+        updates = data.get("state_updates")
+        updates = updates if isinstance(updates, Mapping) else {}
+        if (envelope.status == "ok" and updates.get("site_access_ok") is True
+                and isinstance(updates.get("page_text"), str) and updates["page_text"].strip()):
+            read = True
+            try:
+                domain = urlsplit(str(updates.get("url") or "")).hostname or ""
+            except ValueError:
+                domain = ""
+            if domain and len(domain) <= 253 and re.fullmatch(r"[a-z0-9.-]+", domain) and domain not in hosts:
+                hosts.append(domain)
+        elif envelope.status != "ok":
+            error = data.get("public_query_error") or {}
+            if not isinstance(error, Mapping):
+                continue
+            status = error.get("http_status")
+            if error.get("code") == "source_http_error" and type(status) is int and 400 <= status <= 599:
+                errors.append(str(status))
+    if not read:
+        return ""
+    source = " " + "、".join(hosts) + " 的网页正文" if hosts else "网页正文"
+    failure = "另一次读取返回了 HTTP " + "、".join(dict.fromkeys(errors)) + "。" if errors else ""
+    return f"我读到了{source}。{failure}这次没能在时限内核实答案。"
 
 
 def build_query_result(context, turn, envelopes, *, route, status, reason="", text="",
-                       answer_evidence=None, delivery_status="not_sent", sent=False):
+                       answer_evidence=None, delivery_status="not_sent", sent=False, partial_answer_hash="",
+                       failed_image_count=None):
     """Capture before expression/delivery without adding any query or task."""
     from .contracts import AgentScope
     from shinku.agent.request_scope import RequestScope
+    from shinku.conversation.models import text_digest
     scope = context.get("agent_request_scope")
     if not isinstance(scope, RequestScope):
         primary = next((v for v in turn.messages if str(getattr(v, "message_id", "")) == turn.primary_message_id), None)
@@ -209,48 +264,77 @@ def build_query_result(context, turn, envelopes, *, route, status, reason="", te
         status=status, completion=completion, calls=calls, reason=reason, operation_id=turn.primary_message_id,
         delivery_status=delivery_status, sent=sent,
         verified_answer=(text, answer_evidence) if answer_evidence is not None else None)
+    if route == "public_query" and status == "failed" and not completion["accepted"]:
+        report = image_query_failure_report(reason, failed_image_count)
+        if report and any(row.status == "ok" for row in envelopes):
+            result.pop("result_hash", None)
+            result["execution_report"] = report
+            result = seal_result(result)
+    if (route == "perception" and status == "partial" and bound is not None and bound.kind == "state"
+            and not bound.resolved and context.get("self_state_answer_gap")):
+        # 送给表达层和归档的是宿主核对出的缺口，已读基础设置不能盖过未读的目标字段。
+        result.pop("result_hash", None)
+        result["remaining"] = [context["self_state_answer_gap"]]
+        result = seal_result(result)
+    if route == "public_query" and status == "partial" and not completion["accepted"]:
+        progress = query_progress_text(reason, envelopes)
+        if partial_answer_hash and partial_answer_hash == text_digest(text):
+            # 完整问题仍未解决，已逐条核对的部分答案可原样展示，不能升级为 verified_answer。
+            result.pop("result_hash", None)
+            result["execution_report"] = {"text": text, "source": "reviewed_partial_answer",
+                                          "answer_sha256": partial_answer_hash, "is_fact_evidence": False}
+            result = seal_result(result)
+        elif progress:
+            # 只归档重新从回执生成的正文，不接受调用方提供的草稿作为进展。
+            result.pop("result_hash", None)
+            result["execution_report"] = {"text": progress, "source": "host_query_progress", "is_fact_evidence": False}
+            result = seal_result(result)
     # 历史原话是“读到了什么”，模型答复是未认证草稿。二者都须跨过表达边界，
     # 但不能因为读取成功就成为 result_facts、verified_answer 或完成认证。
     if (route == "perception" and bound is not None and bound.kind == "history"
             and not context.get("bot_history_sources_invalid")
             and not context.get("qq_dialogue_sources_changed")):
+        from shinku.memory.read_contract import read_observation
         observations = []
         for call in calls:
-            if call["name"] != "memory_search" or call["status"] != "ok":
-                continue
-            updates = call["data"].get("state_updates", {})
-            if not isinstance(updates, Mapping):
-                continue
-            inspection = updates.get("memory_inspection", {})
-            lookup = updates.get("memory_lookup", {})
-            if not isinstance(inspection, Mapping) or not isinstance(lookup, Mapping):
-                continue
-            rows = inspection.get("records", [])
-            if not isinstance(rows, (list, tuple)) or not rows:
-                continue
-            records = []
-            for row in rows[:12]:
-                if not isinstance(row, Mapping) or not isinstance(row.get("text"), str):
-                    continue
-                item = {k: copy.deepcopy(row[k]) for k in (
-                    "record_id", "scope", "source_id", "text", "created_at", "updated_at") if k in row}
-                meta = row.get("metadata", {})
-                item["metadata"] = {k: copy.deepcopy(meta[k]) for k in (
-                    "role", "sender_id", "requester_id", "self_id", "source_version",
-                    "owner_source_scope", "owner_participant_id", "reading_representation",
-                    "delivery_status", "delivery_content_complete", "source_time")
-                    if isinstance(meta, Mapping) and k in meta}
-                records.append(item)
-            if records:
-                observations.append({"invocation_id": call["id"], "records": records,
-                    "lookup": {k: copy.deepcopy(lookup[k]) for k in (
-                        "status", "query_completed", "query", "mode", "read_at", "coverage") if k in lookup}})
+            observation = read_observation(call["data"], status=call["status"], invocation_id=call["id"])
+            if observation is not None:
+                observations.append(observation)
+        # 两次确实未命中时，由宿主保留负面回执；缺少哪项事实仍可随结果交给表达层。
+        if bound.disposition == "not_found" and context.get("history_detail_sought"):
+            result["uncertainties"] = [*result.get("uncertainties", []), context["history_detail_sought"]]
+            result.pop("result_hash", None)
+            result = seal_result(result)
+        gap = context.get("history_answer_gap")
         if observations:
             result.pop("result_hash", None)
             result["read_observations"] = observations
+            # 已在对话提示内展示的原话单独署源；不计入工具读取次数或已验证事实。
+            seen = {(r["record_id"], r["text"]) for group in observations for r in group["records"]}
+            dialogue = [r for r in context.get("history_expression_dialogue", ()) if (r["record_id"], r["text"]) not in seen]
+            if dialogue:
+                result["current_dialogue"] = dialogue
             result["presentation"]["history_read_material"] = 1
+            if isinstance(gap, str):
+                # 语义未认证仍完整保存在 verification；表达只拿到真正影响当前答复的缺项。
+                if result["remaining"] == ["原问题的答案尚未通过证据核验"]:
+                    result["remaining"] = []
+                if gap:
+                    result["uncertainties"] = [*result.get("uncertainties", []), gap]
+
             if isinstance(text, str) and text.strip() and not result.get("verified_answer"):
                 result["execution_report"] = {"text": text, "source": "unverified_query_draft",
                                               "is_fact_evidence": False}
+        # 就算查无旧原话，也可交付本轮真正带图生成的答复；收图和读取回执均不认证答案内容。
+        image_answer = context.get("current_image_answer")
+        if (status in {"completed", "partial"} and bound.disposition == "unverified" and bound.query_count
+                and isinstance(image_answer, tuple) and len(image_answer) == 2
+                and image_answer[0] == bound.answer_sha256 == text_digest(text)
+                and type(image_answer[1]) is int and image_answer[1] > 0 and calls
+                and all(call["name"] == "memory_search" and call["status"] == "ok" for call in calls)):
+            result.pop("result_hash", None)
+            result["execution_report"] = {"text": text, "source": "current_image_answer", "is_fact_evidence": False,
+                "model_image_count": image_answer[1], "answer_sha256": bound.answer_sha256}
+        if "result_hash" not in result:
             result = seal_result(result)
     return result

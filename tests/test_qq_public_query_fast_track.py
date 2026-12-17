@@ -238,7 +238,7 @@ def test_approval_required_profile_does_not_use_public_bypass(mode):
     assert json.loads(runtime.calls[1]["user_prompt"])["task_link_options"] == [{"mode": "new"}]
 
 
-def test_three_tools_are_a_hard_cap_then_model_must_answer_without_tools():
+def test_model_can_finish_after_three_reads_and_review_has_no_tools():
     runtime = Runtime(call(), call("private_browser_open", {"url": "https://weather.example/source"}),
         call("private_browser_open", {"url": "https://weather.example/forecast"}), final())
     host, search, reader = bridge(runtime)
@@ -248,19 +248,19 @@ def test_three_tools_are_a_hard_cap_then_model_must_answer_without_tools():
     assert runtime.calls[-1]["native_tools"] is None
 
 
-def test_tool_request_after_three_is_not_executed_or_given_new_budget():
+def test_model_can_select_a_fourth_read_before_finishing():
     runtime = Runtime(call(), call("private_browser_open", {"url": "https://weather.example/source"}),
-        call("private_browser_open", {"url": "https://weather.example/forecast"}), call())
+        call("private_browser_open", {"url": "https://weather.example/forecast"}), call(args={"query": "新角度"}), final())
     host, search, reader = bridge(runtime)
     reply = host.handle_turn(turn())
-    assert reply.reason == "public_query_tool_limit" and reply.agent_status == "partial"
-    assert len(search.calls) + len(reader.calls) == 3
+    assert reply.agent_status == "completed"
+    assert len(search.calls) + len(reader.calls) == 4
 
 
 def test_duplicate_request_does_not_repeat_search_or_loop():
-    host, search, _ = bridge(Runtime(call(), call()))
+    host, search, _ = bridge(Runtime(call(), call(), final("还没有正文。", "partial")))
     reply = host.handle_turn(turn())
-    assert reply.reason == "public_query_tool_limit" and len(search.calls) == 1
+    assert reply.agent_status == "partial" and len(search.calls) == 1
 
 
 def test_mutating_followup_is_not_executed_even_in_full_profile():
@@ -406,10 +406,10 @@ def test_repeated_failed_source_cannot_be_reported_as_partial_completion():
     source = SourceTool("private_browser_open", {"tool_type": "private_browser_open", "followup_context": "read blocked",
         "state_updates": {"private_tool_error": True}})
     request = call("private_browser_open", {"url": "https://weather.example/source"})
-    host, _, _ = bridge(Runtime(request, request), reader=source)
+    host, _, _ = bridge(Runtime(request, request, final("没有读到正文。", "failed")), reader=source)
     reply = host.handle_turn(turn())
-    assert reply.reason == "public_query_tool_limit" and reply.agent_status == "failed"
-    assert len(source.calls) == 1
+    assert reply.reason == "public_query_no_successful_read" and reply.agent_status == "failed"
+    assert len(source.calls) == 2
 
 
 def test_followup_uses_exact_safe_variant_native_schema_not_persistent_or_compact():
@@ -614,3 +614,22 @@ def test_format_retry_timeout_keeps_protocol_cause_without_synthetic_tool_attemp
     reply = host.handle_turn(turn())
     assert "native_tool_arguments_malformed" in reply.final_text and "模型请求超时" in reply.final_text
     assert "TOPSECRET" not in reply.final_text and not reader.calls and len(search.calls) == 1
+
+
+def test_compact_repair_preserves_tools_after_second_search(monkeypatch):
+    url = "https://weather.example/source"
+    malformed = {"kind": "tool", "tool_call": {"name": "__shinku_tool_dispatch__", "arguments": {}}}
+    read = {"kind": "tool", "tool_call": {"name": "private_browser_open", "arguments": {"url": url}}}
+    runtime = Runtime(call(), call(args={"query": "烟台 气温"}), malformed, read, final())
+    host, search, reader = bridge(runtime)
+    original = search.execute
+
+    def search_result(**kwargs):
+        result = original(**kwargs)
+        return result if len(search.calls) == 2 else {"tool_type": search.tool_type, "state_updates": {"results": []}}
+
+    monkeypatch.setattr(search, "execute", search_result)
+    reply = host.handle_turn(turn())
+    assert reply.agent_status == "completed" and len(search.calls) == 2 and len(reader.calls) == 1
+    repair = next(row for row in runtime.calls if "【仅纠正工具调用格式】" in "\n".join(row["system_extra_blocks"]))
+    assert {spec["function"]["name"] for spec in repair["native_tools"]} == {search.tool_type, reader.tool_type}

@@ -228,6 +228,10 @@ class NapCatHost:
         setter = getattr(self.turn_dispatcher, "set_visual_loader", None)
         if callable(setter):
             setter(self.visual_bridge.build)
+        evaluation_setter = getattr(self.turn_dispatcher, "set_evaluation_observer", None)
+        observer = getattr(self.ingress, "note_autonomous_evaluation", None)
+        if callable(evaluation_setter) and callable(observer):
+            evaluation_setter(observer)
 
     def set_passive_observer(self, observer: Callable[[Any], Any] | None) -> None:
         """Attach or remove the pre-route passive memory observer."""

@@ -50,7 +50,7 @@ def write(tool):
 FINAL = {"kind": "final", "text": "The isolated file was created and verified.", "task_outcome": "completed"}
 
 
-def service_at(root, runtime=None, *, tool=None, materials=False):
+def service_at(root, runtime=None, *, tool=None, materials=False, max_workers=1):
     root.mkdir(exist_ok=True)
     tool = tool or DemoFileTool(root)
     runtime = runtime or Runtime()
@@ -63,7 +63,7 @@ def service_at(root, runtime=None, *, tool=None, materials=False):
         resume_safe=True)
     service = AgentService(executor=AgentExecutor(ToolHost(ToolRegistry({tool.tool_type: tool})), ExecutionProfile(runtime)),
         authorize=lambda *_: grant, task_store=store,
-        coordinator=AgentTaskCoordinator(max_workers=1, state_path=root / "workers.sqlite"),
+        coordinator=AgentTaskCoordinator(max_workers=max_workers, state_path=root / "workers.sqlite"),
         material_store=material_store, recovery_enabled=True)
     return service, service.bind(SCOPE), tool, runtime
 
@@ -292,6 +292,52 @@ def test_external_or_unverifiable_effects_require_review(ledger, effect):
         "data": {"state_updates": {"verified_effects": [effect], "delivery_receipt": "receipt-is-not-current-proof"}}}]
     ledger = (store, store.save(task), tool, ledger[3])
     assert review(ledger)["status"] == "review_required"
+
+
+@pytest.mark.parametrize("case,continuable", [
+    ("inline", True), ("archive", True), ("write", False), ("unconfirmed", False),
+    ("alien_invocation", False), ("future_attempt", False), ("expired", False),
+])
+def test_mixed_tool_recovery_requires_invocation_bound_read_proof(ledger, case, continuable):
+    store, task, _, clock = ledger
+    materials = TaskMaterialStore(store, policy=MaterialPolicy(max_refs=1, ttl_seconds=10))
+    class CatalogTool:
+        tool_type = "fixture_catalog"
+        agent_permission_class = "change"
+
+        def agent_recovery_read_only(self, *, call, receipt):
+            return call["arguments"]["method"] == "GET" and receipt == {"read": "catalog"}
+
+    tool = CatalogTool()
+    call = {"id": "catalog", "name": tool.tool_type, "status": "ok",
+            "executed": case != "unconfirmed", "arguments": {"method": "POST" if case == "write" else "GET"},
+            "execution_binding": {**{k: task[k] for k in ("task_id", "requester", "session")},
+                                  "attempt": 2 if case == "future_attempt" else 1}}
+    if case in {"archive", "alien_invocation", "expired"}:
+        original_id = "different-call" if case == "alien_invocation" else call["id"]
+        source = MaterialSource("tool:" + original_id, "executor_result",
+            {"execution_status": "ok", "state_updates": {"read": "catalog"}},
+            provenance={"invocation_id": original_id}, required=False)
+        package = materials.package(task, [source], authorization_ref="executor-return")
+        item = package["items"][0]
+        call["material_reference"] = {k: item[k] for k in ("reference", "version", "content_sha256")}
+        task["material_package"] = materials.package(task, [
+            MaterialSource("tool:later", "executor_result", {"execution_status": "ok"},
+                provenance={"invocation_id": "later"}, required=False)
+        ], authorization_ref="executor-return", previous=package)
+    elif case != "unconfirmed":
+        call["data"] = {"state_updates": {"read": "catalog"}}
+    else:
+        call["executed"] = None
+    task["tool_calls"] = [call]
+    task = store.save(task)
+    if case == "expired":
+        clock[0] += 11
+    result = review((store, task, tool, clock), material_store=materials)
+    assert (result["status"] == "continuable") is continuable
+    if continuable:
+        assert result["checks"][0]["status"] == "preserve_read_result"
+    assert store.read_current(task["task_id"], requester=SCOPE.requester, session=SCOPE.session) == task
 
 
 @pytest.mark.parametrize("change", ["expire", "version", "revoke", "origin", "permission", "missing_store", "incomplete"])

@@ -41,6 +41,7 @@ from shinku.agent.approval import (
 )
 from shinku.agent.budget import (
     TaskBudget,
+    TaskBudgetExceeded,
     bind_task_budget,
     current_task_budget,
 )
@@ -546,7 +547,19 @@ class QQAgentBridge:
         budgeted = (async_enabled or bool(getattr(self, "recovery_enabled", False))
                     or getattr(self, "tool_decision_mode", "legacy") == "task")
         # 任务准入阶段在进入循环前就要准备契约，同步模式下请求也共享原始预算限额
-        budget = TaskBudget(**self.task_budget_limits) if budgeted else None
+        from .autonomous_evaluation import (
+            AutonomousModelBudget, evaluation_feedback, is_optional_interjection,
+        )
+        optional = self._can_silence_autonomous_turn(turn) and is_optional_interjection(turn)
+        budget = (AutonomousModelBudget(self.task_budget_limits if budgeted else {}) if optional
+                  else TaskBudget(**self.task_budget_limits) if budgeted else None)
+        if optional:
+            reason = evaluation_feedback(turn, "started", trace_id=trace_id)
+            if reason:
+                reply = QQAgentReply("silent", reason=reason, delivery_status="suppressed")
+                self.trace_store.finish(trace_id, reply=reply)
+                self._conversation_finish(trace_id, reply)
+                return reply
         # 审批裁定属于原任务预算，不得分配全新预算；查找只读取状态，权限和属主仍由后续逻辑校验
         if async_enabled and not self._can_silence_autonomous_turn(turn):
             try:
@@ -558,17 +571,36 @@ class QQAgentBridge:
                         budget = session["budget"]
             except Exception:
                 pass
-        with self.trace_store.observe(trace_id), bind_qq_turn_usage(trace_id, record_usage), bind_task_budget(budget):
+        from shinku.llm.request_ledger import bind_provider_request_guard
+        with self.trace_store.observe(trace_id), bind_qq_turn_usage(trace_id, record_usage), \
+                bind_task_budget(budget), bind_provider_request_guard(budget.reserve_sdk_attempt if optional else None):
+            reply = None
             try:
                 reply = self._handle_turn(turn, trace_id=trace_id)
             except Exception as exc:
-                self._conversation_finish(trace_id, QQAgentReply("failed", reason=f"bridge_error:{type(exc).__name__}"))
-                self.trace_store.finish(
-                    trace_id,
-                    agent_status="failed",
-                    reason=f"bridge_error:{type(exc).__name__}",
-                )
-                raise
+                if optional and isinstance(exc, TaskBudgetExceeded):
+                    reply = QQAgentReply("silent", reason="autonomous_model_budget_exhausted",
+                                         delivery_status="suppressed")
+                else:
+                    self._conversation_finish(trace_id, QQAgentReply("failed", reason=f"bridge_error:{type(exc).__name__}"))
+                    self.trace_store.finish(
+                        trace_id, agent_status="failed", reason=f"bridge_error:{type(exc).__name__}",
+                    )
+                    raise
+            finally:
+                if optional:
+                    # 覆盖失败和作废，避免只给成功发送计冷却；零派发不惩罚后续评估。
+                    evaluation_feedback(turn, "finished", trace_id=trace_id,
+                        requests=budget.sdk_requests, sent=bool(reply and reply.sent))
+                    self._trace(trace_id, "autonomous_evaluation", status="completed",
+                        outcome="sent" if reply and reply.sent else "not_sent",
+                        requests=budget.sdk_requests, max_requests=budget.max_requests,
+                        main_calls=budget.logical_calls["main"], review_calls=budget.logical_calls["review"],
+                        visual_calls=budget.visual_calls, visual_requests=budget.visual_requests,
+                        main_requests=budget.requests_by_kind["main"],
+                        review_requests=budget.requests_by_kind["review"],
+                        other_requests=budget.requests_by_kind["other"],
+                        blocked_calls=budget.blocked_calls, reason=budget.reason)
         # 异步任务后台交接：若排队成功，由 Worker 独占最终状态与交付，前台直接返回
         if reply.background_task_id and reply.reason == 'delegation_queued':
             # 委托已由原 submit 派发。只交出诊断终结权，不能再次 dispatch，
@@ -770,8 +802,8 @@ class QQAgentBridge:
     def _select_qq_chat_route(self, prepared_turn: QQPreparedTurn) -> QQTurnDecision | QQAgentReply:
         return select_chat_route(prepared_turn, deps=self._chat_routing_dependencies())
 
-    def _deliver_qq_direct_chat(self, selection: QQTurnDecision) -> QQAgentReply:
-        return deliver_direct_chat(selection, deps=self._chat_routing_dependencies())
+    def _deliver_qq_direct_chat(self, selection: QQTurnDecision, *, publication_guard=None) -> QQAgentReply:
+        return deliver_direct_chat(selection, deps=self._chat_routing_dependencies(), publication_guard=publication_guard)
 
     def _dispatch_qq_agent_request(self, selection: QQTurnDecision) -> QQAgentReply:
         if self.delegation is not None:
@@ -856,7 +888,7 @@ class QQAgentBridge:
         guard = getattr(self, "peer_exchange", None)
         context["_peer_exchange_reader"] = guard.is_peer_turn if guard is not None else None
         context["_family_mentions_reader"] = self._family_mention_targets
-        if self.delegation is not None:
+        if self.delegation is not None and self._is_master_turn(context["qq_turn"]):
             from types import SimpleNamespace
             self.delegation.prepare(SimpleNamespace(turn=context['qq_turn'], context=context))
         return run_chat_decision(
@@ -864,7 +896,7 @@ class QQAgentBridge:
             trace_id=trace_id,
             deps=QQChatDecisionDependencies(
                 model=self._model_call_dependencies(), command_state=self.command_state,
-                tool_host=self.tool_host, tool_names=self._tool_names_for_context,
+                tool_host=self.tool_host, tool_names=self._chat_tool_names_for_context,
                 permission_specs=self._tool_specs_for_permission_mode,
                 compact_spec=self._compact_tool_dispatch_spec,
                 resolve_dispatch=self._resolve_compact_tool_dispatch,
@@ -877,6 +909,8 @@ class QQAgentBridge:
                 contract_enabled=lambda: self.task_contract_enabled,
                 tool_decision_mode=self.tool_decision_mode,
                 read_capabilities=self.chat_read_capabilities,
+                public_query_limit=(self.foreground_query_policy.max_tools
+                                    if self.foreground_query_policy.enabled else None),
                 read_policy=lambda: self._policy_for_permission_mode(self.command_state.permission_mode()),
             ),
         )
@@ -894,7 +928,7 @@ class QQAgentBridge:
 
     def _read_only_route_dependencies(self) -> QQReadOnlyRouteDependencies:
         return QQReadOnlyRouteDependencies(
-            command_state=self.command_state, tool_names=self._tool_names_for_context,
+            command_state=self.command_state, tool_names=self._chat_tool_names_for_context,
             registry_handlers=self._registry_handlers,
             policy_for_permission_mode=self._policy_for_permission_mode,
             is_master_turn=self._is_master_turn, primary_request=self._primary_task_request,
@@ -924,6 +958,7 @@ class QQAgentBridge:
             response_turn=self._response_turn, is_poke=self._is_poke_turn,
             express_query=self._express_query_result if self.result_expression is not None else None,
             foreground_policy=foreground, continue_query=continue_query, existing_query=existing_query,
+            deliver_chat=self._deliver_qq_direct_chat,
         )
 
     @staticmethod
@@ -1512,6 +1547,32 @@ class QQAgentBridge:
             "master_addressed_to_bot": master_addressed_to_bot,
         }
 
+    def _guest_public_query_names(self, turn: QQTurn) -> set[str]:
+        """只给身份已确定的访客使用已装配的公开读取；正式执行目录仍由主人独享。"""
+        from .daily_reads import GUEST_PUBLIC_READS
+        if (self.tool_decision_mode != "task" or not self.master_user_ids or not isinstance(turn, QQTurn)
+                or turn.conversation_type not in {"private", "friend", "direct", "group", "guild"}
+                or self._is_master_turn(turn)):
+            return set()
+        # 权限跟随主请求；缺失主消息时不能拿同批最后一位发言者代替。
+        if not any(message.message_id == turn.primary_message_id and message.sender_id
+                   for message in turn.messages):
+            return set()
+        configured = self._configured_tools_for_mode()
+        policy = self._policy_for_permission_mode(self.command_state.permission_mode())
+        return {name for name in GUEST_PUBLIC_READS & configured
+                if name in self.chat_read_capabilities and self.chat_read_capabilities[name].route == "public_query"
+                and policy.accepts(name) and not policy.requires_approval(name)}
+
+    def _chat_tool_names_for_context(self, context) -> set[str]:
+        turn = context.get("qq_turn") if isinstance(context, Mapping) else None
+        if isinstance(turn, QQTurn) and not self._is_master_turn(turn):
+            audience = context.get("audience_context")
+            if isinstance(audience, Mapping) and audience.get("is_master") is False:
+                return self._guest_public_query_names(turn) or {_NO_TOOLS_FOR_NON_MASTER}
+            return {_NO_TOOLS_FOR_NON_MASTER}
+        return self._tool_names_for_context(context)
+
     def _tool_names_for_context(self, context: Mapping[str, Any] | None) -> set[str]:
         """Fail closed for non-owner QQ turns while preserving unconfigured mode."""
 
@@ -1677,13 +1738,15 @@ class QQAgentBridge:
         record_memory: bool = True, track_chat_flow: bool = True, trace_id: str = "",
         tool_envelopes: Sequence[Any] | None = None, autonomous_authorized: bool = False,
         expression_id: str = "", result_hash: str = "", publication_guard: Callable[[], str] | None = None,
+        emotion: str = "",
     ) -> QQAgentReply:
         """All publication paths report one operational boundary, even without memory."""
         self._conversation_step(trace_id, phase="delivery")
         reply = self._send_text(turn, final_text, agent_status=agent_status, reason=reason,
             record_memory=record_memory, track_chat_flow=track_chat_flow, trace_id=trace_id,
             tool_envelopes=tool_envelopes, autonomous_authorized=autonomous_authorized,
-            expression_id=expression_id, result_hash=result_hash, publication_guard=publication_guard)
+            expression_id=expression_id, result_hash=result_hash, publication_guard=publication_guard,
+            emotion=emotion)
         self._conversation_finish(trace_id, reply)
         return reply
 
@@ -1702,6 +1765,7 @@ class QQAgentBridge:
         expression_id: str = "",
         result_hash: str = "",
         publication_guard: Callable[[], str] | None = None,
+        emotion: str = "",
     ) -> QQAgentReply:
         # 文件原件可能在生成期间被遗忘；并入既有逐段发布检查，不能让已生成正文绕过撤销。
         if turn.file_input_sources:
@@ -1726,6 +1790,7 @@ class QQAgentBridge:
                 expression_id=expression_id,
                 result_hash=result_hash,
                 publication_guard=publication_guard,
+                emotion=emotion,
             ),
             dependencies=QQReplyDeliveryDependencies(
                 sender=self.sender,
@@ -2098,7 +2163,7 @@ class QQAgentBridge:
                 operational_context=self._chat_operational_context,
                 permission_mode=self.command_state.permission_mode,
                 permission_guidance=self._permission_mode_guidance,
-                task_guidance=self._chat_task_guidance,
+                task_guidance=lambda: self._chat_task_guidance(state.context),
                 recent_group_replies=self._prompt_recent_group_replies,
                 images=self._images,
                 time_anchor=lambda context: self._format_time_anchor(self._resolve_anchor_time(context)),
@@ -2118,7 +2183,10 @@ class QQAgentBridge:
                     original_state.context[key] = state.context[key]
         return parts
 
-    def _chat_task_guidance(self):
+    def _chat_task_guidance(self, context=None):
+        if (context or {}).get("qq_guest_query_turn"):
+            from .daily_reads import GUEST_QUERY_GUIDANCE
+            return GUEST_QUERY_GUIDANCE
         if self.delegation is not None:
             from .delegation import DELEGATION_GUIDANCE
             return getattr(self.delegation, "guidance", DELEGATION_GUIDANCE)
@@ -2131,7 +2199,7 @@ class QQAgentBridge:
         shared = self._prompt_operational_context(turn, exclude_turn)
         if self.tool_decision_mode != "task":
             return shared
-        if self.delegation is not None:
+        if self.delegation is not None and self._is_master_turn(turn):
             shared = self.delegation.operational_context(turn, shared)
         from .task_interaction import project_operational_context
         return project_operational_context(shared)

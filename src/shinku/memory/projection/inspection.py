@@ -2,7 +2,6 @@
 
 The query is interpretation supplied by the existing conversation model. The
 host retains ownership of requester, scopes, delivery, source versions and time.
-This path does not classify language, rebuild an index, or confirm new facts.
 """
 from dataclasses import replace
 from datetime import datetime
@@ -12,17 +11,26 @@ import time
 from .contracts import Deadline, ProjectionRequest, ProjectionView
 from .sources import connection
 from .view import admissible, render, source_item
-from ..query_time import normalize_recorded_time, recorded_time_window
+from ..query_time import dialogue_period, normalize_recorded_time, recorded_time_window
 
 
-def _timeline(projector, request, deadline, limit):
+def _timeline(projector, request, deadline, limit, *, dialogue_only=False):
     scopes = ",".join("?" for _ in request.allowed_scopes)
     parts, values = [], []
-    for kind, table, key in (("event", "memory_events", "event_id"), ("fact", "memory_facts", "fact_id")):
+    tables = [("event", "memory_events", "event_id")]
+    dialogue_filter = ""
+    if dialogue_only:
+        # 主人共享库也含群聊副本。私聊回顾用原始作用域过滤，避免群聊在候选上限之前挤掉双方对话。
+        dialogue_filter = " AND (source_id LIKE 'turn:%' OR source_id LIKE 'owner:turn:%')"
+        if request.scope.startswith("private:"):
+            dialogue_filter += " AND COALESCE(json_extract(metadata_json,'$.owner_source_scope'),scope) LIKE 'private:%'"
+    else:
+        tables.append(("fact", "memory_facts", "fact_id"))
+    for kind, table, key in tables:
         parts.append(f"""SELECT '{kind}:'||{key} AS rid,scope,created_at AS stamp FROM {table}
             WHERE scope IN ({scopes}) AND status='active' AND created_at<=?
               AND source_id NOT LIKE 'owner:agent-task-detail:%'
-              AND (? IS NULL OR created_at>=?) AND (? IS NULL OR created_at<?)""")
+              AND (? IS NULL OR created_at>=?) AND (? IS NULL OR created_at<?){dialogue_filter}""")
         values.extend((*request.allowed_scopes, request.now, request.start_at, request.start_at,
                        request.end_at, request.end_at))
     with connection(projector.store, deadline) as conn:
@@ -53,8 +61,38 @@ def _related(left, right):
     return False
 
 
+def _missing_dialogue_sources(selected, delivered, scope):
+    """为被展示预算挤掉的本会话回复留下定位符。正文仍须通过第二次授权读取。"""
+    shown = {row.record_id for row in delivered}
+    local = sorted((row for row in selected if row.layer == "episodic"
+                    and row.metadata.get("owner_source_scope", row.scope) == scope
+                    and row.metadata.get("role") in {"user", "assistant"}), key=lambda row: row.created_at)
+    users = [row for row in local if row.record_id in shown and row.metadata["role"] == "user"]
+    linked, between = [], []
+    for i, row in enumerate(local):
+        if row.record_id in shown or row.metadata["role"] != "assistant":
+            continue
+        hint = {"record_id": row.record_id, "scope": row.scope, "source_version": row.metadata["source_version"]}
+        for user in users:
+            # 共享副本与原件可能各占一侧；比对真实来源键，不能拿跨会话时间相近当成引用。
+            if (_related(row, user) or row.source_id.removeprefix("owner:") ==
+                    user.source_id.removeprefix("owner:") + ":assistant"):
+                linked.append({**hint, "anchor_ids": [user.record_id]})
+                break
+        else:
+            if 0 < i < len(local)-1:
+                left, right = local[i-1], local[i+1]
+                if (left.record_id in shown and right.record_id in shown
+                        and left.metadata["role"] == right.metadata["role"] == "user"
+                        and left.created_at < row.created_at < right.created_at):
+                    between.append({**hint, "anchor_ids": [left.record_id, right.record_id]})
+    return (linked[::-1] + between[::-1])[:8]
+
+
 def inspect_context(service, *, conversation_id, conversation_type, requester_id, query,
                     mode, limit, message_id, user_text, self_id, recorded_time=None, source_ids=()):
+    from .. import retrieval_trace
+    retrieval_trace.observe("inspection.request", mode=mode)
     started = time.monotonic()
     if not isinstance(query, str) or len(query) > 2000 or mode not in {"recent", "retrieve", "summary"}:
         raise ValueError("invalid_model_memory_query")
@@ -72,10 +110,7 @@ def inspect_context(service, *, conversation_id, conversation_type, requester_id
     # 主人私聊的主动 recent 读取也是明确的读请求；不能再被旧 recent 路由截断共享范围。
     scope_mode = "retrieve" if owner and scope.startswith("private:") else mode
     scopes = service._history_scopes(scope, owner_request=owner, mode=scope_mode)
-    # Explicit tool intent separates a record's saved time from the subject's
-    # event time. The host parses only the separately declared date expression;
-    # it does not infer that every date mentioned in a query restricts records.
-    # None is retained for older internal callers, not offered by the new tool.
+    dialogue_timeline = False
     if recorded_time is None:
         window = service._request_date_window(query, now=now) if mode != "recent" else None
         time_filter_source = "legacy_query"
@@ -83,9 +118,17 @@ def inspect_context(service, *, conversation_id, conversation_type, requester_id
         recorded_time = normalize_recorded_time(recorded_time)
         if any(recorded_time.values()) and mode == "recent":
             raise ValueError("recent_recorded_time_not_supported")
+        # 只有整句明确在回顾对话且模型未给时间边界时，从用户原话补齐。显式范围和精确来源读取优先。
+        period = dialogue_period(user_text, now=now) if not source_ids else None
+        time_filter_source = "explicit_recorded_time"
+        if period is not None and not any(recorded_time.values()):
+            recorded_time = period
+            time_filter_source = "user_dialogue_period"
+        dialogue_timeline = period is not None and (
+            time_filter_source == "user_dialogue_period" or mode == "summary" or not query.strip()
+        )
         bounds = recorded_time_window(recorded_time)
         window = bounds if any(bound is not None for bound in bounds) else None
-        time_filter_source = "explicit_recorded_time"
     request = ProjectionRequest(scope=scope, allowed_scopes=scopes, requester=requester, self_id=self_id,
         query=user_text or query, retrieval_query=query.strip(), message_id=message_id, now=now,
         history_mode=mode, start_at=window[0] if window else None, end_at=window[1] if window else None,
@@ -93,6 +136,8 @@ def inspect_context(service, *, conversation_id, conversation_type, requester_id
     projector = service.projection
     if projector is None:
         raise RuntimeError("projection_reader_unavailable")
+    compact_dialogue = (scope.startswith("private:") and not source_ids
+                       and (mode == "recent" or (mode == "summary" and window is not None)))
     wanted = max(1, min(12, service.policy.max_results, int(limit)))
     # The tool returns structured sources plus a readable projection. Bound
     # both representations under the audited tool's serialized result budget.
@@ -119,13 +164,15 @@ def inspect_context(service, *, conversation_id, conversation_type, requester_id
             coverage=dict(state='exact_source_handles',candidate_count=len(handles),complete=False,
                           maintenance_in_request=0,absence_means='unknown')
             gaps=[]
-        elif mode == "recent" or not query.strip() or mode == "summary" and window:
-            handles, coverage, gaps = _timeline(projector, request, deadline, policy.candidate_limit)
+        elif dialogue_timeline or mode == "recent" or not query.strip() or mode == "summary" and window:
+            handles, coverage, gaps = _timeline(projector, request, deadline, policy.candidate_limit,
+                                                dialogue_only=dialogue_timeline)
         else:
             handles, coverage, gaps = projector.archive.discover(request, deadline, limit=policy.candidate_limit)
         view.coverage.update(coverage)
         view.gaps.extend(gaps)
-        reserve = min(16, wanted, policy.candidate_limit//4)
+        # 对话时间线已包含问答两侧，按关联扩展会把非对话或其他频道候选带回来。
+        reserve = 0 if dialogue_timeline else min(16, wanted, policy.candidate_limit//4)
         primary_handles = handles[:max(1, policy.candidate_limit-reserve)]
         if len(primary_handles) < len(handles):
             view.gaps.append({"reason":"candidate_budget", "omitted_count":len(handles)-len(primary_handles)})
@@ -137,8 +184,10 @@ def inspect_context(service, *, conversation_id, conversation_type, requester_id
             view.gaps.append({"reason":"source_unavailable_or_unverified", "count":unavailable})
             if source_ids:
                 error='source_handles_unavailable'
-        related, gaps = projector.sources.linked(primary[:wanted], request, deadline, reserve)
-        view.gaps.extend(gaps)
+        related = ()
+        if reserve:
+            related, gaps = projector.sources.linked(primary[:wanted], request, deadline, reserve)
+            view.gaps.extend(gaps)
         related = tuple(h for h in related if h not in attempted)[:policy.candidate_limit-len(attempted)]
         attempted.update(related)
         neighbors = [r for r in projector.sources.read(related, request, deadline)
@@ -158,7 +207,7 @@ def inspect_context(service, *, conversation_id, conversation_type, requester_id
         # evidence to the display budget. Ordinary small reads add no AUX call.
         preview = ProjectionView(records=[source_item(r) for r in selected],
                                  coverage=dict(view.coverage), gaps=list(view.gaps))
-        render(preview, request, policy)
+        render(preview, request, policy, compact_dialogue=compact_dialogue)
         pressure = ({r["record_id"] for r in preview.records if r["text"]}
                     != {r.record_id for r in selected}
                     or any(len(r.text) > policy.record_chars for r in selected))
@@ -195,7 +244,7 @@ def inspect_context(service, *, conversation_id, conversation_type, requester_id
                          candidate_reads=len(attempted), requested_time_window=[request.start_at,request.end_at],
                          time_filter_source=time_filter_source, recorded_time=recorded_time,
                          maintenance_in_request=0)
-    render(view,request,policy,checkpoint)
+    render(view, request, policy, checkpoint, compact_dialogue=compact_dialogue)
     indexed = {r.record_id:r for r in selected}
     records = []
     delivered = []
@@ -228,6 +277,10 @@ def inspect_context(service, *, conversation_id, conversation_type, requester_id
               "execution_authority":False, "model_calls":semantic["calls"],
               "semantic":semantic, "source_relations":view.source_relations,
               "followup_context":view.rendered}
+    if compact_dialogue and not error and delivered:
+        missing = _missing_dialogue_sources(selected, delivered, scope)
+        if missing:
+            result["missing_dialogue_sources"] = missing
     if error:
         result["error"] = error
     elif delivered:
@@ -236,4 +289,7 @@ def inspect_context(service, *, conversation_id, conversation_type, requester_id
             projector.topics.remember_read(request, delivered, Deadline(100))
         except (sqlite3.Error, TimeoutError):
             result["coverage"]["anchor_state"] = "unavailable"
+    retrieval_trace.observe("inspection.finished", delivered, mode=mode,
+        state=error or "completed", candidate_count=len(attempted),
+        rendered_chars=len(view.rendered))
     return result

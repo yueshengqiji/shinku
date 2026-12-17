@@ -9,6 +9,7 @@ import json
 from types import SimpleNamespace
 
 from shinku.agent_runtime.contracts import AgentBoundaryError
+from shinku.angelos.host_capabilities import PreparedCapability, register_tools
 from shinku.tools.workspace import tool_result
 from .instance_probe import InstanceProbe
 from .task_records import TaskRecordsTool
@@ -105,20 +106,24 @@ class InstanceTool(TaskRecordsTool):
             return {'result_valid': False}
 
 
-def install_instance_tools(service, requester, registry):
+def prepare_instance_tools(service, requester, registry):
+    """构造/注册内置能力并返回授权变换，不修改 service.authorize。"""
     tools = tuple(InstanceTool(service, requester, registry, inspect=detail) for detail in (False, True))
     handlers = service.executor.tool_host.registry
     if any(handlers.get(tool.tool_type) is not None for tool in tools):
         raise AgentBoundaryError('instance_tools_already_installed')
-    for tool in tools:
-        handlers.register(tool)
-    original = service.authorize
-    def authorize(scope, task, operation):
-        grant = original(scope, task, operation)
+    register_tools(handlers, tools)
+    def extend_grant(grant, scope, task, operation):
         if grant is None or scope.requester != requester or not scope.session.startswith('angelos:'):
             return grant
         names = {t.tool_type for t in tools if grant.policy.accepts(t.tool_type)}
         policy = replace(grant.policy, risk_by_tool={**{n: 'low' for n in names}, **grant.policy.risk_by_tool})
         return replace(grant, allowed_tools=grant.allowed_tools | names, policy=policy)
-    service.authorize = authorize
-    return tools
+    return PreparedCapability(tools, extend_grant)
+
+
+def install_instance_tools(service, requester, registry):
+    """旧安装入口：复用准备结果，保持原返回值、冲突规则和独立接线行为。"""
+    prepared = prepare_instance_tools(service, requester, registry)
+    service.authorize = prepared.authorizer(service.authorize)
+    return prepared.value

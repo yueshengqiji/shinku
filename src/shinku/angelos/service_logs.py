@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import uuid
 
 from shinku.agent_runtime.contracts import AgentBoundaryError
+from shinku.angelos.host_capabilities import PreparedCapability, register_tools
 from shinku.agent_runtime.information import safe_text
 from shinku.tools.workspace import tool_result
 from .task_records import TaskRecordsTool
@@ -177,19 +178,23 @@ class ServiceLogsTool(TaskRecordsTool):
             return {'result_valid': False}
 
 
-def install_service_logs(service, requester, path, units, *, instances=None):
-    """显式安装后再由四档权限收紧；不修改 Bot 注册表或通用 Shell 权限。"""
+def prepare_service_logs(service, requester, path, units, *, instances=None):
+    """构造/注册内置能力并返回授权变换，不修改 service.authorize。"""
     if service.executor.tool_host.registry.get(ServiceLogsTool.tool_type):
         raise AgentBoundaryError('service_log_tool_conflict')
     tool = ServiceLogsTool(service, requester, path, units, instances=instances)
-    service.executor.tool_host.registry.register(tool)
-    original = service.authorize
-    def authorize(scope, task, operation):
-        grant = original(scope, task, operation)
+    register_tools(service.executor.tool_host.registry, (tool,))
+    def extend_grant(grant, scope, task, operation):
         if (grant is None or scope.requester != requester or not scope.session.startswith('angelos:')
                 or not grant.policy.accepts(tool.tool_type)):
             return grant
         policy = replace(grant.policy, risk_by_tool={tool.tool_type: 'low', **grant.policy.risk_by_tool})
         return replace(grant, allowed_tools=grant.allowed_tools | {tool.tool_type}, policy=policy)
-    service.authorize = authorize
-    return tool
+    return PreparedCapability(tool, extend_grant)
+
+
+def install_service_logs(service, requester, path, units, *, instances=None):
+    """旧安装入口：复用准备结果，保持原返回值、冲突规则和独立接线行为。"""
+    prepared = prepare_service_logs(service, requester, path, units, instances=instances)
+    service.authorize = prepared.authorizer(service.authorize)
+    return prepared.value

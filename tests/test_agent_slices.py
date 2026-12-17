@@ -385,3 +385,28 @@ class BridgeSliceTests(unittest.TestCase):
             self.assertEqual(handler.calls, [])
         finally:
             coordinator.shutdown(wait=True)
+
+    def test_global_round_limit_and_transcript_compaction(self):
+        from shinku.agent.loop import AgentState, AgentDecision, AgentLoop
+        from shinku.agent.loop_progress import _compact_transcript
+        state = AgentState()
+        transcript = []
+        for i in range(30):
+            transcript.append({"role": "tool", "content": f"tool result {i} " + "x" * 250})
+        state.transcript = transcript
+        _compact_transcript(state)
+        self.assertEqual(len(state.transcript), 30)
+        self.assertIn("[...已压缩", state.transcript[0]["content"])
+        self.assertNotIn("[...已压缩", state.transcript[-1]["content"])
+
+        handler = Handler()
+        def planner(*, state):
+            return AgentDecision.tool(ToolInvocation("read", {"n": state.rounds}))
+        budget = TaskBudget(max_requests=100, max_tools=100)
+        loop = AgentLoop(planner=planner, handlers={"read": handler}, max_rounds=4, sliced=True, global_round_limit=10)
+        with bind_task_budget(budget):
+            result = loop.run(context={})
+            while result.status == "yielded":
+                result = loop.run(checkpoint=result.checkpoint)
+        self.assertIn(result.status, ("failed", "completed"))
+        self.assertLessEqual(len(handler.calls), 10)

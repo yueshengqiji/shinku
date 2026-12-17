@@ -53,6 +53,56 @@ def test_real_native_call_precedes_prose_recovery():
     assert 'text' not in parsed
 
 
+def test_trailing_final_protocol_is_detached_without_trusting_completion():
+    body = '已修复输入校验。\n\n实际测试通过；代码 `json.loads(text)` 保留。'
+    envelope = {'kind': 'final', 'text': '较短的重复总结', 'task_outcome': 'completed',
+                'handoff': {'mode': 'summary', 'text': '内部交接'}}
+    raw = body + '\n\n' + json.dumps(envelope, ensure_ascii=False)
+    assert call(raw) == {'kind': 'final', 'text': body, 'task_outcome': 'partial'}
+
+
+@pytest.mark.parametrize('prefix,suffix', [
+    ('下面是协议示例：\n\n', ''), ('An example follows.\n\n', ''),
+    ('协议如下\n\n', ''), ('引用代码\n\n```json\n', '\n```'),
+    ('协议对象：', ''), ('解释\n\n> ', ''), ('解释\n\n', '\n随后继续解释。'),
+    ('代码片段\n\n    ', ''), ('代码片段\n\n\t', ''),
+])
+def test_literal_final_examples_are_not_removed(prefix, suffix):
+    text = prefix + json.dumps({'kind': 'final', 'text': 'example', 'task_outcome': 'completed'}) + suffix
+    assert call(text)['text'] == text
+
+
+@pytest.mark.parametrize('envelope', [
+    '{"kind":"final","text":"a","text":"b","task_outcome":"completed"}',
+    '{"kind":"final","text":"unfinished',
+    '{"kind":"tool","text":"a","task_outcome":"completed"}',
+    '{"kind":"final","text":"a","task_outcome":"completed","tool_calls":[]}',
+    '{"kind":"final","text":"a","task_outcome":"completed","task_contract":{}}',
+])
+def test_malformed_or_execution_envelope_does_not_become_decision(envelope):
+    text = '已有的正文。\n\n' + envelope
+    assert call(text) == {'kind': 'final', 'text': text, 'task_outcome': 'partial'}
+
+
+def test_incremental_sdk_preserves_raw_provider_message_and_delivers_only_body(monkeypatch, tmp_path):
+    from test_angelos_json_stream import stream_sdk, delta, USAGE, AngelosRuntime, ReasoningView
+    body = '已完成合成修改；测试结果见实际回执。'
+    raw = body + '\n\n' + json.dumps({'kind': 'final', 'text': '重复总结', 'task_outcome': 'completed',
+                                    'handoff': {'mode': 'summary', 'text': '内部记录'}})
+    def script():
+        yield delta({'content': raw[:20]})
+        yield delta({'content': raw[20:]})
+        yield delta(finish='stop')
+        yield USAGE
+    seen=[]
+    with stream_sdk(script, monkeypatch) as (runtime, calls, closed):
+        host=AngelosRuntime(runtime, ReasoningView(tmp_path/'outputs.sqlite3'))
+        with host.bind_task('synthetic'):
+            result=host.call_chat_json(system_prompt='s',user_prompt='u',fallback=FALLBACK,provider_message_sink=seen.append)
+        assert result['text']==body and result['task_outcome']=='partial'
+        assert seen[0]['content']==raw and len(calls)==1 and closed
+
+
 def test_diagnostic_prose_survives_real_service_delivery(tmp_path):
     """同一SDK/规划/交付链保留含错误对象的答复，不把局部证据判成任务决策。"""
     from dataclasses import replace
@@ -77,3 +127,8 @@ def test_diagnostic_prose_survives_real_service_delivery(tmp_path):
     finally:
         service.coordinator.shutdown(wait=True)
         service.task_store.close()
+
+
+def test_direct_reply_code_fence_markdown_not_hijacked_by_partial_json():
+    text = '```python\npayload = {"kind": "tool", "tool_call": {"type": "demo"}}\n```\n\n纯文本说明结束。'
+    assert call(text) == {'kind': 'final', 'text': text, 'task_outcome': 'partial'}

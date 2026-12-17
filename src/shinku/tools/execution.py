@@ -218,6 +218,16 @@ def _result_value(result: Any, name: str, default: Any) -> Any:
     return getattr(result, name, default)
 
 
+def shell_session_scope_denied(updates, feedback):
+    """从工具回执读取归属拒因。旧 Shell 只通过固定错误信封返回机器码。"""
+    if not isinstance(updates, Mapping):
+        return False
+    if updates.get('error_code') == 'shell_session_not_in_task':
+        return True
+    return (updates.get('private_tool_error') is True and
+            feedback == '<tool_use_error>工具执行失败：私用工具没有完成：shell_session_not_in_task</tool_use_error>')
+
+
 def result_to_envelope(*, invocation: ToolInvocation, result: Any) -> ToolResultEnvelope:
     if result is None:
         return ToolResultEnvelope(
@@ -278,7 +288,7 @@ def result_to_envelope(*, invocation: ToolInvocation, result: Any) -> ToolResult
             ),
         },
         events=[dict(item) for item in list(events or []) if isinstance(item, Mapping)],
-        executed=True,
+        executed=not (failure_code == 'user_input_changed' and updates.get('executed') is False),
     )
 
 
@@ -305,6 +315,10 @@ def execute_invocation(
         raw_call=raw_call,
         context=context,
     )
+    inbox = context.get('angelos_turn_inputs') if isinstance(context, dict) else None
+    if inbox and not inbox.dispatchable():
+        return None, ToolResultEnvelope(invocation_id=invocation.id, status="blocked",
+            model_feedback="新用户指令已到达，此调用未派发。", data={"code": "user_input_changed"}, executed=False)
     try:
         result = handler.execute(call=call, context=context)
     except Exception as exc:

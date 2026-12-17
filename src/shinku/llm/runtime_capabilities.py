@@ -189,10 +189,8 @@ class RuntimeCapabilitiesMixin:
             return ""
 
     def _protocol_of(self, bundle: ModelBundle) -> str:
-        return str(
-            getattr(bundle.client, "_shinku_protocol", getattr(bundle.client, "protocol", ""))
-            or ""
-        ).strip().lower()
+        from .runtime_types import client_protocol
+        return client_protocol(bundle.client)
 
     def _is_malformed_native_tool_call(self, response: Any) -> bool:
         try:

@@ -54,13 +54,40 @@ _METRIC_KEYS = frozenset({"started_at", "finished_at", "elapsed_ms", "input_char
 _NESTED_KEYS = frozenset({"budget", "usage", "verification", "completion", "nested", "contract_shape"})
 _CONTROL_VALUE = re.compile(r"[A-Za-z0-9_.:\[\]/\-]{0,160}\Z")
 _CONTROL_KEYS |= {'binding', 'span_id', 'parent_id', 'request_id'}
+_CONTROL_KEYS |= {'attention_mode', 'attention_reason', 'requested_model', 'reported_model', 'call_kind'}
 _METRIC_KEYS |= {'duration_ms', 'elapsed_seconds', 'cache_hit_tokens', 'cache_miss_tokens',
                  'cache_creation_tokens', 'reasoning_tokens', 'timing_truncated', 'timing_error'}
+_METRIC_KEYS |= {'main_calls', 'review_calls', 'blocked_calls', 'main_requests',
+                 'review_requests', 'other_requests'}
+_METRIC_KEYS |= {'decision_calls', 'provider_requests'}
+_METRIC_KEYS |= {'visual_calls', 'visual_requests', 'model_image_count', 'cached_image_count'}
 
 
 def _event_diagnostics(value: Mapping[str, Any]) -> dict[str, Any]:
     """补充已有事件的安全字段；不把任意嵌套映射或相似键名放入通用白名单。"""
     clean: dict[str, Any] = {}
+    if value.get("name") == "memory_retrieval":
+        from shinku.memory.diagnostics import clean_retrieval
+        return clean_retrieval(value)
+    if value.get("name") == "history_read_check":
+        from shinku.memory.followup import REQUEST_MODES
+        # 只持久化这一事件的枚举；旧记录缺失的字段保持缺失。
+        for key, choices in (
+            ("requested_mode", (*REQUEST_MODES, "omitted", "other")),
+            ("time_change", ("inherited", "unchanged", "changed", "not_checked")),
+            ("reject_at", ("none", "proposal", "first_read", "normalize_call",
+                           "followup_mode_check", "followup_query_check")),
+        ):
+            if value.get(key) in choices:
+                clean[key] = value[key]
+        if "normalize_ok" in value and (value["normalize_ok"] is None or type(value["normalize_ok"]) is bool):
+            clean["normalize_ok"] = value["normalize_ok"]
+        return clean
+    if value.get("name") == "fast_public_query_tool":
+        from .public_query_feedback import trace_failure
+        error = trace_failure(value.get("error"))
+        if error:
+            clean["error"] = error
     if value.get("name") == "chat_stream_complete":
         first = value.get("first_chunk_ms")
         # None表示未取得观测，不能伪造为0；布尔值不是耗时或片段计数。
@@ -100,7 +127,7 @@ def _response_protocol_diagnostics(value: Mapping[str, Any]) -> dict[str, Any]:
     if value.get("name") != "chat_response_protocol":
         return clean
     stages = value.get("stages")
-    known = {"native_call", "json_object", "partial_object", "plain_reply_candidate",
+    known = {"chat_content", "native_call", "json_object", "partial_object", "plain_reply_candidate",
         "parse_invalid", "empty_response", "transport_error", "output_incomplete",
         "final_text_json_recovered", "wait_text_json_recovered"}
     if isinstance(stages, (list, tuple)):
@@ -117,6 +144,8 @@ def _response_protocol_diagnostics(value: Mapping[str, Any]) -> dict[str, Any]:
                   if isinstance(shape.get(k), str) and shape[k] in choices}
         if type(shape.get("body_chars")) is int and 0 <= shape["body_chars"] <= 2**31 - 1:
             detail["body_chars"] = shape["body_chars"]
+        if type(shape.get('native_call_count')) is int and 0 <= shape['native_call_count'] <= 2**31 - 1:
+            detail['native_call_count'] = shape['native_call_count']
         clean["response_shape"] = detail
     return clean
 
@@ -215,6 +244,8 @@ class TurnTraceStore:
             "finished_at": None,
             "elapsed_ms": None,
             "conversation_type": str(getattr(turn, "conversation_type", "") or "").strip().lower(),
+            "attention_mode": str(getattr(turn, "attention_mode", "") or ""),
+            "attention_reason": str(getattr(turn, "attention_reason", "") or ""),
             "conversation_id": str(getattr(turn, "conversation_id", "") or "").strip(),
             "message_id": str(getattr(turn, "primary_message_id", "") or "").strip(),
             "message_ids": [
@@ -249,6 +280,13 @@ class TurnTraceStore:
                     raise ValueError('trace_timing_binding_mismatch')
                 if provider:
                     row = {k: event.get(k) for k in ('binding', 'request_id', 'status', 'elapsed_seconds')}
+                    # 只保留受控模型标识，不记录端点、提示词、工具参数或异常正文。
+                    for key in ("requested_model", "reported_model"):
+                        value = event.get(key)
+                        if isinstance(value, str) and _CONTROL_VALUE.fullmatch(value):
+                            row[key] = value
+                    if event.get("call_kind") in {"main", "review", "other"}:
+                        row["call_kind"] = event["call_kind"]
                     row['phase'] = event.get('phase') if event.get('phase') in PHASES else 'unclassified'
                     row['usage'] = {k: (event.get('usage') or {}).get(k) for k in provider_usage({})}
                     summarize_calls([dict(row, status='unknown' if row['status'] == 'started' else row['status'])])
@@ -269,7 +307,9 @@ class TurnTraceStore:
                     upstream(dict(row, binding=upstream_binding))
                 except Exception:
                     pass
-        with bind_observer(trace_id, emit), bind_provider_calls(trace_id, provider_event):
+        from shinku.memory.diagnostics import capture_to_trace
+        with bind_observer(trace_id, emit), bind_provider_calls(trace_id, provider_event), \
+                capture_to_trace(lambda name, **details: self.stage(trace_id, name, **details)):
             yield
 
     def stage(self, trace_id: str, name: str, **details: Any) -> None:
@@ -286,6 +326,10 @@ class TurnTraceStore:
                 for key, value in details.items()
                 if str(key).strip().lower() not in _SENSITIVE_KEYS
             }
+            if name == "memory_retrieval":
+                # 专用白名单保留64个有界阶段，避免通用列表裁剪静默丢掉后半段。
+                from shinku.memory.diagnostics import clean_retrieval
+                clean = clean_retrieval(details)
             record["stages"].append({"name": str(name or "stage")[:80], "elapsed_ms": elapsed, **clean})
             if len(record['stages']) > self.max_stages:
                 record['timing_truncated'] = True
@@ -317,14 +361,44 @@ class TurnTraceStore:
                 record["status"] = "finished"
             self._persist()
 
-    def snapshot(self, *, limit: int = 30) -> list[dict[str, Any]]:
+    def desktop_progress(self, conversation_id, message_id):
+        """用桌面作用域和消息 ID 查单轮，仅返回固定标签，不暴露调试正文。"""
+        with self._lock:
+            row = next((r for r in reversed(self._items) if r["conversation_type"] == "desktop"
+                        and r["conversation_id"] == conversation_id and r["message_id"] == message_id), None)
+            if row is None:
+                return None
+            for stage in reversed(row["stages"]):
+                name, status = stage["name"], stage.get("status")
+                if name == "desktop_agent_status":
+                    labels = {"running": "Angelos 正在处理", "queued": "Angelos 已接单",
+                              "completed": "正在整理委托结果", "failed": "委托执行失败",
+                              "blocked": "委托遇到阻碍", "waiting_user": "委托等待用户操作"}
+                    if status in labels:
+                        return labels[status]
+                if name == "agent_delegation" and stage.get("task_id"):
+                    return "Angelos 已接单"
+                if name == "provider_request" and status == "started":
+                    return "正在整理委托结果" if stage.get("phase") == "expression" else "等真红回复"
+                if name == "provider_request" and status in {"completed", "failed", "timeout", "cancelled"}:
+                    return {"completed": "已收到模型回复", "failed": "模型请求失败",
+                            "timeout": "模型请求超时", "cancelled": "模型请求已取消"}[status]
+                if name == "desktop_query_started":
+                    return "正在查询资料"
+                if name == "fast_public_query_tool":
+                    return "已收到查询回执"
+            return "真红已收到消息"
+
+    def snapshot(self, *, limit: int = 30, trace_id: str = "") -> list[dict[str, Any]]:
         wanted = max(1, min(self.max_items, int(limit or 30)))
         with self._lock:
             self._expire()
-            rows = list(self._items)[-wanted:]
+            rows = [row for row in self._items if not trace_id or row["trace_id"] == trace_id][-wanted:]
             from shinku.phase_timing import summarize_phases
             snapshots = [self._copy(row) for row in reversed(rows)]
             for row in snapshots:
+                from shinku.memory.diagnostics import summarize_turn
+                row['memory'] = summarize_turn(row)
                 row['performance'] = summarize_phases(
                     [s for s in row['stages'] if s.get('name') == 'phase_timing'],
                     [s for s in row['stages'] if s.get('name') == 'provider_request'],

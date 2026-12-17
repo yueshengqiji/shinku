@@ -338,3 +338,54 @@ def test_native_host_request_updates_remain_exact_and_ordered_after_summary(monk
     assert p==original and first['content'] not in runtime.calls[0]['user_prompt']
     assert last['content'] not in runtime.calls[0]['user_prompt']
     assert len(runtime.calls)==1
+
+
+@pytest.mark.parametrize(('fault', 'failures', 'expected'), [('timeout', 4, 5), ('server', 5, 5), ('denied', 1, 1)])
+def test_segment_recovery_has_own_physical_budget(tmp_path, monkeypatch, fault, failures, expected):
+    """用真实 SDK 和合成分段输入；只重发失败的第二片，首片、执行请求和用量分别核对。"""
+    import httpx
+    from shinku.llm import context_compaction
+    from shinku.llm.call_recovery import invoke_observed
+    from test_model_call_recovery import FAST, OPTIONS, status_error
+    from test_working_context import unknown_window, working_policy
+
+    unknown_window(monkeypatch)
+    monkeypatch.setattr(context_compaction, '_SUMMARY_RECOVERY', FAST)
+    segments, decisions = [], []
+
+    def respond(payload):
+        if not context_compaction.is_summary_call():
+            decisions.append(payload)
+            return {'reply': '继续'}
+        segments.append(payload['messages'])
+        if 2 <= len(segments) <= failures + 1:
+            if fault == 'timeout':
+                raise httpx.ReadTimeout('synthetic timeout')
+            raise status_error(500 if fault == 'server' else 403)
+        return {'summary': '已观察的结果；其他待核实。'}
+
+    with sdk(respond) as (base, calls):
+        runtime = AngelosRuntime(base, ReasoningView(), context_awareness=True,
+                                 working_context_policy=working_policy(), compaction_path=tmp_path/'segments.db')
+        budget = TaskBudget(max_requests=32, max_tokens=4000000)
+        def decide():
+            return runtime.call_chat_json(system_prompt='合成JSON', user_prompt='当前要求',
+                history_turns=[{'role':'user','content':'合成历史。'*2500}], fallback={}, temperature=0)
+        try:
+            with runtime.bind_task('segments'), bind_task_budget(budget):
+                if fault == 'timeout':
+                    result, _ = invoke_observed(decide, options=OPTIONS, policy=FAST)
+                    assert result == {'reply': '继续'} and len(decisions) == 1
+                else:
+                    with pytest.raises(NativeProtocolError, match='context_summary_failed'):
+                        invoke_observed(decide, options=OPTIONS, policy=FAST)
+                    assert not decisions
+            assert segments.count(segments[0]) == 1
+            assert segments.count(segments[1]) == expected
+            saved = json.loads(runtime.compactor.db.execute('SELECT payload FROM context_compactions').fetchone()[0])
+            assert saved['summary_request_count'] == len(segments)
+            assert saved['summary_retry_count'] == expected - 1
+            assert budget.requests == len(calls) == len(segments) + len(decisions)
+        finally:
+            runtime.compactor.db.close()
+            runtime.view.db.close()

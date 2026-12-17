@@ -11,9 +11,13 @@ from shinku.agent_runtime.recovery import _effect_reason, record_recovery
 
 
 def context():
-    turn = ConversationTurn(SimpleNamespace(conversation_reply_delivery=True), None, 'fixture', 1, None)
+    from shinku.agent_runtime.execution_modes import ExecutionMode
+    # 这里只装配恢复观察所需的合成 direct 模式；不把宿主默认 bool 当作已绑定任务模式。
+    mode = ExecutionMode('direct_reply', 'host_default_v1')
+    turn = ConversationTurn(SimpleNamespace(conversation_reply_delivery=True), None, 'fixture', 1, None, mode=mode)
     return {'_agent_conversation_turn': turn, 'agent_task_state': {
-        'task_id': 'fixture', 'requester': 'owner', 'session': 'fixture-session', 'execution_attempt': 1}}
+        'task_id': 'fixture', 'requester': 'owner', 'session': 'fixture-session', 'execution_attempt': 1,
+        'input_mode': 'conversation', 'execution_mode': mode.record()}}
 
 
 class FileObserver:

@@ -50,7 +50,7 @@ _TOP_FIELDS = {"schema_version", "task_id", "attempt", "version", "updated", "sc
     "constraints", "contract", "execution", "verification", "evidence", "facts", "artifacts", "remaining",
     "uncertainties", "budget", "execution_report", "delivery", "deployment", "route", "operation_id",
     "task_identity_missing", "verified_answer", "result_hash", "information", "presentation", "delivery_brief",
-    "read_observations"}
+    "read_observations", "current_dialogue"}
 
 _URL_USERINFO = re.compile(r'(https?://)[^/@\s"<>]+@', re.I)
 _URL_CREDENTIAL = re.compile(

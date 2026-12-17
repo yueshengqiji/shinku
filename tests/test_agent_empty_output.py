@@ -26,6 +26,8 @@ def test_invalid_output_preserves_raw_and_receipts_without_fake_draft(tmp_path, 
         with native_sdk(responder) as (runtime, calls):
             service.executor.profile = replace(service.executor.profile, runtime=runtime, runtime_meters_budget=True, native_tool_history=True)
             host=ServiceHost(service,requester='owner');port=host.port('one')
+            # 旧单次无恢复场景显式关闭决策恢复，避免空返回进入默认重试循环
+            host.service.executor.profile.runtime.model_call_recovery_policy = None
             if after_read:seed(service,'old')
             handle=port.submit(AgentTurnRequest('explain','解释一下'))
             view=settled(port,handle.task_id);result=port.result(handle.task_id)
@@ -71,18 +73,25 @@ def test_legacy_observer_policy_is_unchanged():
         assert len(calls)==1
 
 
-def test_explanation_scope_guidance_reaches_actual_model_request(tmp_path):
+@pytest.mark.parametrize('reply_delivery', [True, False], ids=['direct', 'strict'])
+def test_explanation_scope_guidance_reaches_actual_model_request(tmp_path, reply_delivery):
     service,tool,_=demo_service(tmp_path)
     def responder(payload,index):
         instructions='\n'.join(m.get('content','') for m in payload['messages'] if m['role']=='system')
-        assert '不要自行把实际运行程序' in instructions
-        assert '静态推导须标明是推导' in instructions
-        assert '用户明确要求运行、实测或调试' in instructions
+        # 模式由可信宿主显式选择；两种指导都要到达 SDK，不能把旧提示塞回默认直接答复。
+        if reply_delivery:
+            assert '简单问题直接回答' in instructions
+            assert '依据本轮真实回执交付结果' in instructions
+            assert '只有相应回执支持时才报告修改、测试或送达' in instructions
+        else:
+            assert '不要自行把实际运行程序' in instructions
+            assert '静态推导须标明是推导' in instructions
+            assert '用户明确要求运行、实测或调试' in instructions
         return {'role':'assistant','content':json.dumps({'kind':'final','text':'静态推导：range(3)依次产生0、1、2；未实际运行程序。','task_outcome':'completed'},ensure_ascii=False)},'stop'
     try:
         with native_sdk(responder) as (runtime,calls):
             service.executor.profile=replace(service.executor.profile,runtime=runtime,native_tool_history=True)
-            host=ServiceHost(service,requester='owner');port=host.port('one')
+            host=ServiceHost(service,requester='owner',reply_delivery=reply_delivery);port=host.port('one')
             handle=port.submit(AgentTurnRequest('explain-code','解释 for i in range(3): print(i)'))
             assert settled(port,handle.task_id)['status']=='completed'
             result=port.result(handle.task_id)

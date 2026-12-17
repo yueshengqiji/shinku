@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from types import SimpleNamespace
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 from ..providers.catalog import (
     ModelServiceConfigStore,
@@ -53,6 +54,10 @@ class RuntimeModelServiceConfig(SimpleNamespace):
             ),
             "ENABLE_NATIVE_TOOL_DECISION": str(env.get("SHINKU_ENABLE_NATIVE_TOOL_DECISION", "") or "").lower()
             in {"1", "true", "yes", "on"},
+            # 本实例实测过的精确路由独立保存；切换供应商会重算下面的派生白名单。
+            "VERIFIED_CHAT_TOOL_ROUTES": tuple(
+                item.strip() for item in env.get("SHINKU_CHAT_VERIFIED_TOOL_ROUTES", "").split(",") if item.strip()
+            ),
             "NATIVE_TOOL_PROVIDER_ALLOWLIST": str(env.get("SHINKU_NATIVE_TOOL_PROVIDER_ALLOWLIST", "") or ""),
         }
         for prefix in ("TEXT", "AUX", "CHAT", "VISION"):
@@ -69,12 +74,18 @@ class RuntimeModelServiceConfig(SimpleNamespace):
             for field in ("API_KEY", "BASE_URL", "MODEL_NAME", "API_PROTOCOL"):
                 value = str(getattr(self, f"{prefix}_{field}", "") or "")
                 os.environ[f"SHINKU_{prefix}_{field}"] = value
-        os.environ["SHINKU_ENABLE_NATIVE_TOOL_DECISION"] = (
-            "true" if bool(getattr(self, "ENABLE_NATIVE_TOOL_DECISION", False)) else "false"
-        )
-        os.environ["SHINKU_NATIVE_TOOL_PROVIDER_ALLOWLIST"] = str(
-            getattr(self, "NATIVE_TOOL_PROVIDER_ALLOWLIST", "") or ""
-        )
+        base = str(getattr(self, "CHAT_BASE_URL", "") or "").rstrip("/")
+        model = getattr(self, "CHAT_MODEL_NAME", "")
+        declaration = str(getattr(self, "NATIVE_TOOL_PROVIDER_ALLOWLIST", "") or "")
+        # 端口、路径和模型均须匹配。切走时自动失效，切回时重新生效。
+        verified = (getattr(self, "CHAT_API_PROTOCOL", "") == "openai" and
+                    f"{base}|{model}" in getattr(self, "VERIFIED_CHAT_TOOL_ROUTES", ()))
+        if verified:
+            exact = f"{urlsplit(base).netloc}:{model}"
+            declaration = ",".join(dict.fromkeys(filter(None, (*declaration.split(","), exact))))
+        enabled = getattr(self, "ENABLE_NATIVE_TOOL_DECISION", False) or verified
+        os.environ["SHINKU_ENABLE_NATIVE_TOOL_DECISION"] = "true" if enabled else "false"
+        os.environ["SHINKU_NATIVE_TOOL_PROVIDER_ALLOWLIST"] = declaration
 
 
 class RuntimeModelServiceController:

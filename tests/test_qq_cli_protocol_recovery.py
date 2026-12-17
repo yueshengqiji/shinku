@@ -50,9 +50,9 @@ def test_diagnostic_does_not_include_unknown_values(name):
 def test_ping_address_is_not_a_file_contract_target():
     from shinku.agent.verification import SmartCompletionVerifier
     gate = SmartCompletionVerifier(allowed_tool_names=[])
-    request = "来老婆，我来测试一下你的cli能力，你ping一下221.214.140.66"
+    request = "请测试命令行，你ping一下192.0.2.10"
     contract = {"deliverables": ["ping 命令结果"], "requirements": [{"id": "r1",
-        "effect": "command_run", "targets": [], "checks": {"command": "ping.exe 221.214.140.66", "exit_code": 0}}]}
+        "effect": "command_run", "targets": [], "checks": {"command": "ping.exe 192.0.2.10", "exit_code": 0}}]}
     assert gate.target_coverage_gaps(contract, [request]) == []
-    for text in ['读取 "你ping一下221.214.140.66"', '读取 C:/fixture/221.214.140.66', '读取 221.214.140.66']:
+    for text in ['读取 "你ping一下192.0.2.10"', '读取 C:/fixture/192.0.2.10', '读取 192.0.2.10']:
         assert gate.target_coverage_gaps(contract, [text]), text

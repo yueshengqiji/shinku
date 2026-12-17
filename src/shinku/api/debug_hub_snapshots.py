@@ -94,7 +94,7 @@ def _agent_snapshot(assembly: Any) -> dict[str, Any]:
     }
 
 
-def _trace_snapshot(assembly: Any, *, limit: int = 30) -> list[dict[str, Any]]:
+def _trace_snapshot(assembly: Any, *, limit: int = 30, trace_id: str = "") -> list[dict[str, Any]]:
     """读取 QQ Agent 的有限结构化回合追踪，不触碰聊天原文。"""
 
     bridge = getattr(assembly, "bridge", None)
@@ -103,10 +103,53 @@ def _trace_snapshot(assembly: Any, *, limit: int = 30) -> list[dict[str, Any]]:
     if not callable(snapshot):
         return []
     try:
-        rows = snapshot(limit=max(1, min(100, int(limit or 30))))
+        rows = snapshot(limit=max(1, min(100, int(limit or 30))), **({"trace_id": trace_id} if trace_id else {}))
     except Exception:
         return []
     return [dict(item) for item in rows if isinstance(item, dict)] if isinstance(rows, list) else []
+
+
+def _autonomous_usage_snapshot(traces: list[dict[str, Any]]) -> dict[str, Any]:
+    """按回合和实际请求 ID 去重；旧记录未知模式/缺失 usage 不伪造为完整账单。"""
+    summary = dict(turns=0, requests=0, sent=0, silent=0, discarded=0, failed=0,
+                   input_tokens=0, output_tokens=0, unknown_usage_requests=0,
+                   review_requests=0, blocked_calls=0, legacy_turns=0, partial=False)
+    seen = set()
+    for row in traces:
+        identifier = row.get("trace_id")
+        if not identifier or identifier in seen:
+            continue
+        seen.add(identifier)
+        if not row.get("attention_mode"):
+            summary["legacy_turns"] += 1
+        if row.get("attention_mode") != "autonomous":
+            continue
+        summary["turns"] += 1
+        summary["sent"] += int(bool(row.get("sent")))
+        reason = str(row.get("reason") or "")
+        discarded = any(word in reason for word in ("superseded", "expired", "updates_"))
+        summary["discarded"] += int(discarded)
+        summary["silent"] += int(row.get("status") == "silent" and not discarded)
+        summary["failed"] += int(row.get("status") in {"failed", "interrupted"})
+        summary["partial"] |= bool(row.get("timing_truncated") or row.get("timing_error"))
+        requests = {}
+        for stage in row.get("stages", []):
+            if stage.get("name") == "provider_request" and stage.get("request_id"):
+                requests[stage["request_id"]] = stage
+            elif stage.get("name") == "autonomous_evaluation":
+                if type(stage.get("blocked_calls")) is int:
+                    summary["blocked_calls"] += max(0, stage["blocked_calls"])
+        summary["requests"] += len(requests)
+        for request in requests.values():
+            summary["review_requests"] += int(request.get("call_kind") == "review")
+            usage = request.get("usage") or {}
+            if type(usage.get("input_tokens")) is int:
+                summary["input_tokens"] += max(0, usage["input_tokens"])
+            else:
+                summary["unknown_usage_requests"] += 1
+            if type(usage.get("output_tokens")) is int:
+                summary["output_tokens"] += max(0, usage["output_tokens"])
+    return summary
 
 
 def _attention_snapshot(napcat_host: Any, assembly: Any, *, limit: int = 80) -> dict[str, Any]:
@@ -180,6 +223,7 @@ def _attention_snapshot(napcat_host: Any, assembly: Any, *, limit: int = 80) -> 
     return {
         "available": True,
         "summary": payload.get("summary", {}),
+        "evaluation": _autonomous_usage_snapshot(traces),
         "items": items,
     }
 

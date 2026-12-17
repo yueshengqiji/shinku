@@ -138,8 +138,12 @@ def test_legacy_workbench_uses_real_authorized_snapshot_no_metadata_or_research_
         assert '已验证' not in result['execution_report']['text']
         assert 'verified_answer' not in result  # 建议没有被提升成已核实事实。
         fact = result['facts'][0]['value']['tools']
-        assert fact['available_count'] == (4 if materials else 3)
-        assert set(fact['available_names']) == ({'demo_file', 'read_self_state', 'read_task_records', 'task_material_read'} if materials else {'demo_file', 'read_self_state', 'read_task_records'})
+        # 未关联目录也有宿主 workspace_info；其它目录工具仍不能凭登记获得授权。
+        expected_tools = {'demo_file', 'read_self_state', 'read_task_records', 'workspace_info'}
+        if materials:
+            expected_tools.add('task_material_read')
+        assert fact['available_count'] == len(expected_tools)
+        assert set(fact['available_names']) == expected_tools
         assert result['budget']['tools'] == 1
         assert turn['text'] == '你觉得自己是否还缺少一部分工具'
 

@@ -38,8 +38,11 @@ class ContextCompactionTool:
             task, grant = self.turn.current(context)
             if not grant.policy.accepts(self.tool_type):
                 raise AgentBoundaryError('context_compaction_not_authorized')
-            runtime = self.turn.service.executor.profile.runtime
-            result = runtime.request_context_compaction(task['task_id'], args['reason'])
+            runtime = self.turn.execution_runtime
+            request = getattr(runtime, 'request_context_compaction', None)
+            if not callable(request):
+                raise NativeProtocolError('context_compaction_unavailable')
+            result = request(task['task_id'], args['reason'])
             return tool_result(self.tool_type, result)
         except (AgentBoundaryError, NativeProtocolError) as ex:
             return tool_result(self.tool_type, {'code':str(ex),'grants_permissions':False,

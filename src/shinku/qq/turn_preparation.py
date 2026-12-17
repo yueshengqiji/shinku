@@ -19,6 +19,7 @@ from shinku.phase_timing import timed
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 import re
+import sqlite3
 import time
 from typing import Any
 
@@ -27,6 +28,7 @@ from shinku.memory import MemoryService
 from shinku.memory.models import MemoryContext, MemoryDecision
 from shinku.memory.history_requirement import host_requests_history_check
 
+from .cards import with_forward_notes
 from .chat_flow import ChatFlowController, ChatFlowDecision
 from .commands import QQCommandState
 from .turn_models import QQPreparedTurn, QQTurnEffects
@@ -104,7 +106,10 @@ def prepare_qq_turn(
     )
     # 读取归可信宿主所有，只消费主消息的已收文件/明确引用；群成员不会因此获得执行工具权限。
     # 正文只留在本回合；来源和版本随实际送达回执保存，不在被动观察群消息时下载。
-    if (deps.file_reader is not None and not is_poke
+    if turn.conversation_type == "desktop" and turn.desktop_files:
+        from shinku.desktop_attachments import prepare_texts
+        prepare_texts(turn, context, requester)
+    elif (deps.file_reader is not None and not is_poke
             and deps.command_state.is_agent_enabled() and not deps.command_state.is_stopped()):
         from .file_continuity import prepare_file_inputs
         files, sources = prepare_file_inputs(turn, deps.file_reader, deps.memory_service)
@@ -168,6 +173,12 @@ def _prepare_memory(
         except Exception as exc:
             write_error = type(exc).__name__
             deps.effects.trace(trace_id, "memory_failure", stage="record", error_type=write_error)
+        if not write_error and getattr(turn, 'terminal_image_history', None) is not None:
+            try:
+                turn.terminal_image_history.prepare(turn)
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                turn.terminal_image_history.offered.clear()
+                deps.effects.trace(trace_id, "terminal_image_history", status="unavailable", error_type=type(exc).__name__)
         if isinstance(memory_context, MemoryContext):
             memory_context = replace(memory_context, audit={**memory_context.audit,
                 "prepare_ms":query_ms, "record_ms":round((time.monotonic()-write_start)*1000,3),
@@ -196,23 +207,27 @@ def _record_user_messages(
                 item_id == turn.primary_message_id
                 or deps.message_mentions_bot(message)
             )
+            body = (str(getattr(message, "text", "") or "").strip()
+                    or attachment_label(getattr(message, "attachments", ()))
+                    or ("[图片附件]" if turn.visuals_for(item_id) else ""))
             deps.memory_service.record_turn(
                 conversation_id=turn.conversation_id,
                 conversation_type=turn.conversation_type,
                 message_id=item_id,
-                text=str(getattr(message, "text", "") or "").strip()
-                or attachment_label(getattr(message, "attachments", ()))
-                or ("[图片附件]" if turn.visuals_for(item_id) else ""),
+                text=with_forward_notes(body, (message,)),
                 metadata=item_meta,
             )
     else:
+        # 调度器会为没有图片的消息保留空槽。只有当前消息实际附带的视觉输入才能作为图片占位。
+        body = turn.combined_text or "".join(dict.fromkeys(
+            attachment_label(getattr(message, "attachments", ())) for message in turn.messages))
+        if not body and any(turn.visuals_for(mid) for mid in turn.message_ids):
+            body = "[图片附件]"
         deps.memory_service.record_turn(
             conversation_id=turn.conversation_id,
             conversation_type=turn.conversation_type,
             message_id=turn.primary_message_id,
-            text=turn.combined_text or "".join(dict.fromkeys(
-                attachment_label(getattr(message, "attachments", ())) for message in turn.messages))
-                or ("[图片附件]" if turn.visual_inputs else ""),
+            text=with_forward_notes(body, turn.messages),
             metadata=message_meta,
         )
 

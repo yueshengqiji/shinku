@@ -15,7 +15,8 @@ class BuildPy(build_py):
             self.mkpath(str(destination))
             names = ("index.html", "app.css", "app.js")
             if frontend == "angelos":
-                names += ("context.js", "layout.js", "activity.js", "log-view.js", "sessions.js", "usage.js", "workspace.js", "editor.js", "editor/THIRD_PARTY_LICENSES.txt")
+                # sdist 的递归清单不会替 wheel 复制资源；新增页面依赖必须一并入包。
+                names += ("session-state.js", "history.js", "history-controller.js", "presentation.js", "artifact-view.js", "model-selection.js", "turn-view.js", "messages.js", "notifications.js", "context.js", "layout.js", "activity.js", "log-view.js", "sessions.js", "usage.js", "workspace.js", "editor.js", "editor/THIRD_PARTY_LICENSES.txt")
             for name in names:
                 asset = source / name
                 if not asset.is_file():

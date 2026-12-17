@@ -25,8 +25,14 @@ def provider(status, error, *, read_first=False, final_text=None, read_count=0):
     def handle(request):
         wire = json.loads(request.content); calls.append(wire)
         if len(calls) <= (read_count or int(read_first)):
+            args = {'path': 'a.txt'}
+            if read_count:
+                args.update(start_line=len(calls), line_count=1)
+                # 本用例验证原生前缀，模拟模型按收到的整理提醒提交续查说明。
+                if len(calls) == 9:
+                    args['investigation_reason'] = {'gap': '末尾行尚未核对', 'impact': '决定能否确认覆盖全文'}
             message = dict(role='assistant', content=None, tool_calls=[dict(id=f'read-{len(calls)}',type='function',
-                function=dict(name='workspace_read_lines',arguments=json.dumps({'path':'a.txt', **({'start_line':len(calls),'line_count':1} if read_count else {})})))])
+                function=dict(name='workspace_read_lines',arguments=json.dumps(args)))])
             finish = 'tool_calls'
         elif final_text is not None:
             message = {'role':'assistant','content':final_text}; finish = 'stop'
@@ -55,10 +61,15 @@ def provider(status, error, *, read_first=False, final_text=None, read_count=0):
     (400,{'code':'context_length_exceeded'},'context_limit','上下文长度'),
     (413,{},'request_too_large','过大的请求'),
     (500,{},'service_unavailable','暂时不可用'),
+    (503,{'code':'upstream_authentication_required'},'auth_unavailable','重新授权'),
+    (400,{'code':'model_not_found','type':'invalid_request_error'},'model_not_found','找不到所选模型'),
+    (404,{'code':'model_not_found'},'model_not_found','找不到所选模型'),
     (400,{},'request_rejected','拒绝了本次请求'),
 ])
 def test_http_error_reaches_workbench_without_leaking_body_or_retries(tmp_path,status,error,category,phrase):
     with provider(status,error) as (runtime,calls), workbench(tmp_path,None,runtime=runtime) as (client,service,host,_):
+        # 此组只验错误分类与脱敏；恢复次数由test_model_call_recovery覆盖。
+        host.profile.runtime.model_call_recovery_policy = None
         cid=conversation(client);send(client,cid)
         result=wait(client,cid)['turns'][0]['result']
         assert result['execution']['status']=='failed',json.dumps(result,ensure_ascii=False)
@@ -67,6 +78,8 @@ def test_http_error_reaches_workbench_without_leaking_body_or_retries(tmp_path,s
         task=service.task_store.get(result['task_id'],requester=host.requester,session='angelos:'+cid)
         metadata=task.get('progress', {})['conversation_call_failure']
         assert metadata['category']==category and metadata['http_status']==status
+        if category == 'model_not_found':
+            assert metadata['provider_code']=='model_not_found'
         assert PRIVATE not in json.dumps(result,ensure_ascii=False)+json.dumps(metadata)
         assert task['stop_reason']=='conversation_call_failed'
 
@@ -102,6 +115,20 @@ def test_model_text_cannot_forge_host_failure_category(tmp_path):
 def test_plain_exception_words_are_not_an_account_diagnosis():
     assert provider_failure(RuntimeError('insufficient balance'))=={}
     assert 'category' not in call_failure_metadata('call',RuntimeError('insufficient balance'))
+
+
+def test_auth_unavailable_failure_diagnosis():
+    # 模拟网关上游凭据未就绪 503 场景，验证细粒度诊断能够准确提取代号并说明原因
+    request = httpx.Request('POST', 'https://example.invalid/v1/chat/completions')
+    resp = httpx.Response(503, request=request, json={'error': {'code': 'auth_unavailable', 'message': 'all 1 credentials in pool "workbuddy" are unavailable'}})
+    exc = httpx.HTTPStatusError('503 Service Unavailable', request=request, response=resp)
+    info = provider_failure(exc)
+    assert info['category'] == 'auth_unavailable'
+    assert info['http_status'] == 503
+    assert info['provider_code'] == 'auth_unavailable'
+    from shinku.llm.provider_failure import failure_explanation
+    text = failure_explanation(info)
+    assert 'auth_unavailable' in text and '503' in text and '凭据未就绪或不可用' in text
 
 
 def test_long_investigation_advice_is_append_only_and_not_a_tool_limit(tmp_path):

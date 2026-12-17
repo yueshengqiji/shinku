@@ -22,6 +22,8 @@ _FIELDS = frozenset({
 })
 _RESOURCE = re.compile(r"[A-Za-z0-9_+=/.-]{1,512}\Z")
 _CQ = re.compile(r"\[CQ:(\w+)((?:,[^\]]*)?)\]", re.I)
+_SHARE_LABELS = {"title": "标题", "desc": "说明", "description": "说明", "summary": "摘要",
+                 "brief": "简述", "content": "说明", "prompt": "提示", "source": "来源", "tag": "来源"}
 
 
 def cq_segments(text: str) -> list[dict[str, Any]]:
@@ -49,21 +51,118 @@ def card_context(segments: Sequence[Any], fetch_forward: Callable | None = None)
     return QQCardReader(fetch_forward).render(segments)
 
 
+def _card_rows(context: str) -> list[dict]:
+    if not isinstance(context, str) or not context:
+        return []
+    try:
+        rows = json.loads(context.partition("\n")[2])
+    except (ValueError, RecursionError):
+        return []
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def shared_card_note(context: str) -> str:
+    """从宿主已解析的卡面取展示文字，跳过链接字段、转发节点和原始载荷。"""
+    rows = _card_rows(context)
+    notes = []
+    for row in rows:
+        if (row.get("kind") not in {"json", "xml", "share"}
+                or "forward" in row or row.get("status") not in {"parsed", "partial"}):
+            continue
+        # 小程序有时把节目名放在 desc，把平台名放在 title；不猜哪一个是节目本身。
+        fields = row.get("fields", {})
+        if not isinstance(fields, dict):
+            continue
+        display: dict[str, list[str]] = {}
+        for path, raw in fields.items():
+            name = path.rsplit(".", 1)[-1].casefold()
+            if name not in _SHARE_LABELS or (name == "content" and row["kind"] != "share"):
+                continue
+            value = " ".join(str(raw).split())
+            if value:
+                display.setdefault(name, []).append(value if len(value) <= 240 else value[:239] + "…")
+        if display:
+            notes.append(" · ".join(dict.fromkeys(
+                f"{label}「{value}」" for name, label in _SHARE_LABELS.items() for value in display.get(name, ())
+            )))
+    if not notes:
+        return ""
+    return "[分享卡片·外部引用，仅卡面文字]\n" + "\n".join(notes)
+
+
+def _coverage_complete(value):
+    if isinstance(value, Mapping):
+        if (value.get("status") in {"unavailable", "unsupported", "truncated", "partial", "not_read"}
+                or value.get("_coverage") == "truncated"):
+            return False
+        return all(_coverage_complete(item) for item in value.values())
+    if isinstance(value, list):
+        return all(_coverage_complete(item) for item in value)
+    return True
+
+
 def card_context_complete(context: str) -> bool:
     """资料包沿用宿主结构化覆盖状态；模型不得把缺失正文报告成完整读取。"""
-    def complete(value):
-        if isinstance(value, Mapping):
-            if (value.get("status") in {"unavailable", "unsupported", "truncated", "partial", "not_read"}
-                    or value.get("_coverage") == "truncated"):
-                return False
-            return all(complete(item) for item in value.values())
-        if isinstance(value, list):
-            return all(complete(item) for item in value)
-        return True
     try:
-        return complete(json.loads(context.split("\n", 1)[1]))
+        return _coverage_complete(json.loads(context.split("\n", 1)[1]))
     except (ValueError, IndexError, RecursionError):
         return False
+
+
+def _has_forward_body(forward: Mapping) -> bool:
+    """节点可能只有未读取的图片占位或失效的嵌套转发，不能把节点数量当作正文。"""
+    for node in forward.get("nodes") or ():
+        if not isinstance(node, Mapping):
+            continue
+        for part in node.get("content") or ():
+            if not isinstance(part, Mapping):
+                continue
+            if part.get("kind") == "text" and str(part.get("text", "")).strip():
+                return True
+            nested = part.get("forward", part)
+            if nested.get("kind") == "forward":
+                if _has_forward_body(nested):
+                    return True
+            elif part.get("fields"):
+                return True
+    return False
+
+
+def forward_note(context: str) -> str:
+    """只保留宿主所见的转发类型和读取状态，节点正文仍归外部引用。"""
+    rows = _card_rows(context)
+    labels = []
+    clipped = any(row.get("reason") == "field_limit" for row in rows)
+    for row in rows:
+        forward = row.get("forward", row)
+        if not isinstance(forward, dict) or forward.get("kind") not in ("node", "forward"):
+            continue
+        if not _has_forward_body(forward):
+            state = "未取得正文"
+        elif clipped or not _coverage_complete(forward):
+            state = "正文仅部分可读"
+        else:
+            state = "已取得正文"
+        labels.append(f"[合并转发聊天记录：{state}]")
+    return "\n".join(dict.fromkeys(labels))
+
+
+def empty_forward_only(turn) -> bool:
+    """私聊仅收到一份空转发时可直接告知读取结果，混合消息交给主模型理解。"""
+    if turn.conversation_type != "private" or len(turn.messages) != 1 or turn.combined_text:
+        return False
+    message = turn.messages[0]
+    segments = getattr(message, "segments", ())
+    if len(segments) != 1 or segments[0].kind != "forward":
+        return False
+    rows = _card_rows(message.card_context)
+    return (len(rows) == 1 and rows[0].get("kind") == "forward"
+            and rows[0].get("reason") == "fetch_failed_or_empty")
+
+
+def with_forward_notes(text: str, messages: Sequence[Any]) -> str:
+    notes = dict.fromkeys(forward_note(getattr(message, "card_context", "")) for message in messages)
+    return "\n".join(filter(None, (text, *notes)))
 
 
 class QQCardReader:

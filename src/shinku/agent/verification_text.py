@@ -51,7 +51,18 @@ def receipt(call: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def user_requested_action(user_goal: str, keywords: Sequence[str]) -> bool:
+    """判定用户目标是否包含对助手的显式动作请求。
+
+    设计原因与完成核验边界：
+    1. 文本转换回复（is_reply_composition）：如“改写下面这段话：...”，冒号后是操作对象而非系统指令，豁免；
+    2. 文档/笔记分享（is_document_or_note_share）：长文分享、Markdown 笔记或日志排错中偶现的技术动作词，
+       属于背景陈述而非任务工单，豁免；
+    3. 投影分句（execution_request_text）：过滤掉目的状语、定语修饰及第三方主语陈述，仅保留真正的显式动作指令。
+    """
     if is_reply_composition(user_goal):
+        return False
+    from .request_intent import is_document_or_note_share
+    if is_document_or_note_share(user_goal):
         return False
     goal = execution_request_text(user_goal).strip()
     if not goal or not any(keyword in goal for keyword in keywords):
@@ -92,7 +103,7 @@ def is_file_mention(source: str, start: int, end: int, value: str, *, quoted: bo
     if file_label:
         return True
     # A network command glued to Chinese prose can be consumed by the broad
-    # filename regexp ("你ping一下221.214.140.66"). It is an address, not a
+    # filename regexp ("你ping一下192.0.2.10"). It is an address, not a
     # missing file deliverable. Explicit quoted names/paths stay authoritative.
     if not quoted:
         address = re.search(r"(?<![0-9.])([0-9]+(?:\.[0-9]+){3})$", value)

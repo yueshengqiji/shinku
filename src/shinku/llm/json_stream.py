@@ -25,12 +25,28 @@ def json_stream_scope(sink):
 
 def enabled(bundle):
     from .context_compaction import is_summary_call
+    from .runtime_types import client_protocol
     return (_sink.get() is not None and not is_summary_call()
-            and getattr(bundle.client, '_shinku_protocol', '') == 'openai')
+            and client_protocol(bundle.client) == 'openai')
 
 
 def _value(value, key, default=None):
     return value.get(key, default) if isinstance(value, dict) else getattr(value, key, default)
+
+
+def _merge_stream_field(current: str, part: str) -> str:
+    """合并流式分块中的标量字段（如 tool_call 的 name 与 id）。
+
+    兼容标准增量分片、GLM/Zhipu/OneAPI 等网关在每个 chunk 中重复发送完整名称或 ID、
+    以及少数网关前缀累积下发的行为，避免名称重复倍增超长或 ID 损坏。
+    """
+    if not current:
+        return part
+    if not part or part == current:
+        return current
+    if part.startswith(current):
+        return part
+    return current + part
 
 
 def consume(dispatch, *, bundle, payload, attempt_budget):
@@ -41,7 +57,7 @@ def consume(dispatch, *, bundle, payload, attempt_budget):
     from shinku.agent.budget import current_task_budget, TaskBudgetExceeded
     sink = _sink.get(); ident = uuid.uuid4().hex
     body, reasoning, calls = [], [], {}
-    finish, usage, model = None, None, payload['model']
+    finish, native_finish, usage, model = None, None, None, payload['model']
     size, chars, display, last_emit = 0, 0, '', 0.0
     stream = None
 
@@ -86,6 +102,7 @@ def consume(dispatch, *, bundle, payload, attempt_budget):
                     if any(_value(delta, k) for k in ('content', 'reasoning_content', 'tool_calls')):
                         raise NativeProtocolError('model_stream_after_finish')
                 finish = _value(choice, 'finish_reason') or finish
+                native_finish = _value(choice, 'native_finish_reason') or native_finish
                 delta = _value(choice, 'delta') or {}
                 for key, target in (('content', body), ('reasoning_content', reasoning)):
                     part = _value(delta, key)
@@ -110,26 +127,54 @@ def consume(dispatch, *, bundle, payload, attempt_budget):
                         if part is not None:
                             if not isinstance(part, str):
                                 raise NativeProtocolError('model_stream_tool_part_invalid')
-                            size += len(part.encode('utf-8')); target[key] += part
+                            size += len(part.encode('utf-8'))
+                            if key == 'arguments':
+                                target[key] += part
+                            else:
+                                target[key] = _merge_stream_field(target[key], part)
                 if size > MAX_NATIVE_BYTES:
                     raise NativeProtocolError('native_history_resource_limit')
             emit('streaming')
         check()
-        if finish not in ('stop', 'tool_calls', 'length', 'content_filter'):
-            raise NativeProtocolError('model_stream_missing_finish')
-        if finish in ('length', 'content_filter'):
+        if calls:
+            if sorted(calls) != list(range(len(calls))):
+                raise NativeProtocolError('model_stream_tool_index_gap')
+            # 补齐/去重调用标识，防御兼容网关未下发 id 或多工具重复分配同一 id。
+            seen_ids = set()
+            for i in sorted(calls):
+                c = calls[i]
+                call_id = c.get('id')
+                if not call_id or call_id in seen_ids:
+                    c['id'] = f"call_{ident[:16]}_{i}"
+                seen_ids.add(c['id'])
+        # SDK扩展字段在重建响应时必须保留；先投影结束原因，再做完整性检查。
+        from .response_protocol import note_finish_reason, incomplete_finish_reason, bounded_finish_reason, note_response_shape
+        note_finish_reason(finish, native_finish)
+        note_response_shape(''.join(body), transport='stream', response={'choices': [{'message': {
+            'reasoning_content': ''.join(reasoning), 'tool_calls': list(calls.values())}}]})
+        incomplete = incomplete_finish_reason(finish, native_finish)
+        if incomplete:
             from .response_protocol import note_incomplete_response
-            note_incomplete_response(finish)
+            note_incomplete_response(incomplete)
             raise NativeProtocolError('model_stream_incomplete')
+        # 原生工具格式错误交现有调用解析器；其他未知结束不能当作成功。
+        known = {'stop', 'tool_calls', 'malformed_function_call', 'unexpected_tool_call'}
+        if finish is None:
+            from .call_recovery import active_recovery
+            if active_recovery() is not None:
+                # 未收齐的工具参数只用于原有诊断，重试时仍从原决策输入开始。
+                raise EOFError('model_stream_missing_finish')
+        if bounded_finish_reason(finish) not in known:
+            raise NativeProtocolError('model_stream_missing_finish')
         message = {'role': 'assistant', 'content': ''.join(body)}
         if reasoning:
             message['reasoning_content'] = ''.join(reasoning)
         if calls:
-            if sorted(calls) != list(range(len(calls))):
-                raise NativeProtocolError('model_stream_tool_index_gap')
             message['tool_calls'] = [calls[i] for i in sorted(calls)]
         response = ChatCompletion.model_validate({'id': ident, 'object': 'chat.completion', 'created': int(time.time()),
-            'model': model, 'usage': usage, 'choices': [{'index': 0, 'finish_reason': finish, 'message': message}]})
+            'model': model, 'usage': usage, 'choices': [{'index': 0,
+                'finish_reason': finish if finish in ('stop', 'tool_calls') else 'stop',
+                'native_finish_reason': bounded_finish_reason(native_finish or finish), 'message': message}]})
         emit('completed' if finish in ('stop', 'tool_calls') else 'incomplete', force=True)
         return response
     except BaseException:

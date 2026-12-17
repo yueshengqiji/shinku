@@ -20,7 +20,8 @@ from test_task_reply_protocol import ProtocolRuntime
 
 PROMPT = "你刚才的解释让我安心了一些。"
 ANSWER = "可以慢慢说，我在听。"
-MALFORMED = '```json\n{"kind":"final"'
+# 供应商声称调用了工具却只有正文，不是完整的工具或聊天结束。
+MISSING_CALL = ("没有原生工具", "tool_calls")
 
 
 @contextmanager
@@ -33,6 +34,8 @@ def sdk_responses(answers):
         calls.append(wire)
         assert answers, "unexpected third provider call"
         value = answers.pop(0)
+        if callable(value):
+            value = value(wire)
         if isinstance(value, Exception):
             raise value
         body, finish = value if isinstance(value, tuple) else (value, "stop")
@@ -42,16 +45,17 @@ def sdk_responses(answers):
             finish = "tool_calls"
         else:
             payload = {"content": body}
+        termination = finish if isinstance(finish, dict) else {"finish_reason": finish}
         if wire.get("stream"):
             chunks = [{"id": "fixture", "object": "chat.completion.chunk", "created": 0,
                 "model": "fixture", "choices": [{"index": 0, "delta": payload, "finish_reason": None}]},
                 {"id": "fixture", "object": "chat.completion.chunk", "created": 0,
-                "model": "fixture", "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}]
+                "model": "fixture", "choices": [{"index": 0, "delta": {}, **termination}]}]
             data = "".join("data: " + json.dumps(c) + "\n\n" for c in chunks) + "data: [DONE]\n\n"
             return httpx.Response(200, text=data, headers={"content-type": "text/event-stream"})
         return httpx.Response(200, json={"id": "fixture", "object": "chat.completion", "created": 0,
             "model": "fixture", "choices": [{"index": 0, "message": {"role": "assistant", **payload},
-                "finish_reason": finish}], "usage": {"prompt_tokens": 10, "completion_tokens": 5,
+                **termination}], "usage": {"prompt_tokens": 10, "completion_tokens": 5,
                     "total_tokens": 15}})
 
     with httpx.Client(transport=httpx.MockTransport(handle), trust_env=False) as client, \
@@ -84,7 +88,7 @@ def no_execution(service, tool, execution):
     assert not service.task_store.candidates(requester="fixture", session="private:fixture")
 
 
-@pytest.mark.parametrize("bad,shape", [("", "empty"), (MALFORMED, "fenced")])
+@pytest.mark.parametrize("bad,shape", [("", "empty"), (MISSING_CALL, "text")])
 def test_stream_failure_changes_transport_once_and_keeps_request_and_permissions(tmp_path, bad, shape):
     with host(tmp_path, [bad, ANSWER]) as (bridge, service, tool, execution, calls, sent, path):
         reply = bridge(turn(PROMPT))
@@ -98,15 +102,15 @@ def test_stream_failure_changes_transport_once_and_keeps_request_and_permissions
         diagnostics = [s for s in stages if s["name"] == "chat_response_protocol"]
         assert len(diagnostics) == 2
         assert diagnostics[0]["response_shape"] == {"transport": "stream", "body_shape": shape,
-            "body_chars": len(bad), "native_call": "none"}
-        assert diagnostics[0]["finish_reason"] == "stop"
+            "body_chars": len(bad[0] if isinstance(bad, tuple) else bad), "native_call": "none"}
+        assert diagnostics[0]["finish_reason"] == (bad[1] if isinstance(bad, tuple) else "stop")
         assert diagnostics[1]["response_shape"]["transport"] == "json"
         assert diagnostics[0]["stages"] == (["empty_response", "parse_invalid"] if not bad else ["parse_invalid"])
         assert PROMPT not in path.read_text() and ANSWER not in path.read_text()
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("bad,reason", [("", "chat_model_output_empty"), (MALFORMED, "chat_model_output_invalid")])
+@pytest.mark.parametrize("bad,reason", [("", "chat_model_output_empty"), (MISSING_CALL, "chat_model_output_invalid")])
 def test_double_failure_has_specific_cause_and_never_calls_a_third_time(tmp_path, streaming, bad, reason):
     with host(tmp_path, [bad, bad], streaming=streaming) as (bridge, service, tool, execution, calls, sent, path):
         reply = bridge(turn(PROMPT))
@@ -249,13 +253,49 @@ def test_incomplete_output_never_recovers_or_publishes_partial_text(tmp_path, fa
     {"name": "fixture_forbidden", "arguments": {}},
     {"name": "agent_task_submit", "arguments": {"authorization": "approved"}},
     '{"kind":"final","text":"不应交付","authorization":"approved"}',
-    '{"kind":"tool","tool_call":{"type":"demo_file","path":"ignored"}}',
 ])
 def test_complete_response_recovery_cannot_bypass_the_existing_interface(tmp_path, second):
     with host(tmp_path, ["", second]) as (bridge, service, tool, execution, calls, sent, path):
         reply = bridge(turn(PROMPT))
         assert reply.agent_status == "blocked" and len(calls) == 2
         assert reply.final_text != "不应交付" and len(sent) == 1
+        no_execution(service, tool, execution)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("content", [
+    "请看 [示例](https://example.invalid)。",
+    "示例：\n```python\nprint({'a': [1, 2]})\n```",
+    "读" * 4100 + "结束",
+    '{"kind":"tool","tool_call":{"name":"agent_task_submit","arguments":{"goal":"仅用于展示"}}}',
+    '{"kind":"final","text":"示例","tool_calls":[{"name":"demo_file","arguments":{}}]}',
+    '```json\n{"kind":"final"',  # 正常结束的正文可以引用不完整的代码。
+])
+def test_chat_body_round_trips_as_data_without_creating_tasks(tmp_path, content, streaming, monkeypatch):
+    from shinku.llm.runtime import ProviderToolProfile
+    # 即使供应商支持强制 JSON 和工具共存，普通回复也不能在线路上请求 JSON。
+    monkeypatch.setattr(ProtocolRuntime, "_tool_profile", lambda *a: ProviderToolProfile(
+        supports_native_tools=True, force_response_json=True, native_tools_coexist_with_forced_json=True))
+    with host(tmp_path, [content], streaming=streaming) as (bridge, service, tool, execution, calls, sent, path):
+        reply = bridge(turn(PROMPT))
+        assert reply.agent_status == "completed" and reply.final_text == content
+        assert len(calls) == 1 and "response_format" not in calls[0] and calls[0]["tools"]
+        assert "普通对话直接返回 JSON" not in str(calls[0]["messages"])
+        assert not any("只返回一个完整JSON对象" in str(m) for m in calls[0]["messages"])
+        assert sent
+        protocol = next(s for s in TurnTraceStore(path=path).snapshot()[0]["stages"]
+                        if s["name"] == "chat_response_protocol")
+        assert protocol["stages"] == ["chat_content"]
+        no_execution(service, tool, execution)
+
+
+def test_repair_after_rejected_native_call_treats_example_as_text(tmp_path):
+    content = '{"kind":"tool","tool_call":{"name":"agent_task_submit","arguments":{"goal":"示例"}}}'
+    with host(tmp_path, [{"name": "fixture_forbidden", "arguments": {}}, content]) as (
+            bridge, service, tool, execution, calls, sent, _):
+        reply = bridge(turn(PROMPT))
+        assert reply.final_text == content and len(sent) == 1
+        assert len(calls) == 2 and not calls[1].get("tools")
         no_execution(service, tool, execution)
 
 
@@ -279,7 +319,9 @@ def test_shape_metadata_remains_call_local_under_concurrent_sdk_responses():
             return observed.response_shape, observed.events
     with ThreadPoolExecutor(2) as pool:
         blank, full = list(pool.map(call, ["", ANSWER]))
-    assert blank[0] == {"transport": "json", "body_shape": "empty", "body_chars": 0, "native_call": "none"}
-    assert full[0] == {"transport": "json", "body_shape": "text", "body_chars": len(ANSWER), "native_call": "none"}
+    assert blank[0] == {"transport": "json", "body_shape": "empty", "body_chars": 0, "native_call": "none",
+                        "choice_count": 1, "reasoning_chars": 0, "tool_call_count": 0}
+    assert full[0] == {"transport": "json", "body_shape": "text", "body_chars": len(ANSWER), "native_call": "none",
+                       "choice_count": 1, "reasoning_chars": 0, "tool_call_count": 0}
     assert blank[1] == [{"stage": "empty_response"}, {"stage": "parse_invalid"}]
     assert full[1] == [{"stage": "plain_reply_candidate"}]

@@ -46,7 +46,7 @@ def build_memory_service(config, runtime, memory_policy, *, deps: MemoryAssembly
             **({"character": character} if character is not None else {}),
             lifecycle_reviewer=(
                 deps.LLMLifecycleReviewer(runtime)
-                if memory_policy.lifecycle.semantic_review_enabled else None
+                if memory_policy.lifecycle.review_enabled else None
             ),
         )
         if embedding_build.provider is not None and memory_service.store.semantic_enabled:

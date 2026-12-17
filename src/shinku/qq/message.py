@@ -217,6 +217,8 @@ class IncomingMessage:
     quoted_message: dict[str, Any] = field(default_factory=dict)
     # 仅宿主解析器生成；不接受事件自报的已读取资料，正文仍独立供控制指令判断。
     card_context: str = ""
+    # 仅入站宿主在确认群戳目标后填充，随本轮传递；不从 OneBot 载荷反序列化。
+    poke_group_lines: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     @classmethod
     def from_event(cls, event: Mapping[str, Any]) -> "IncomingMessage":
@@ -310,6 +312,10 @@ class IncomingMessage:
                 quoted_message = cls.from_event(embedded_quote).as_dict()
             except (TypeError, ValueError):
                 quoted_message = {}
+        raw = dict(event)
+        if event_kind == "poke":
+            # 通知不能自报群聊快照。当前群的瞬时发言只能由入站宿主附加。
+            raw.pop("_shinku_group_context", None)
         return cls(
             message_id=message_id,
             sender_id=sender_id,
@@ -317,7 +323,7 @@ class IncomingMessage:
             conversation_type=conversation_type,
             segments=segments,
             timestamp=_timestamp(event.get("time", event.get("timestamp"))),
-            raw_event=dict(event),
+            raw_event=raw,
             event_kind=event_kind,
             quoted_message=quoted_message,
             card_context=card_context(segments),

@@ -101,6 +101,14 @@ class MemorySourceReader:
         """Exact caller-authorized scope only; full retained source, no lost raw revival."""
         return self.read_sources(requests=((record_id, scope, expected_hash),), now=now)[0]
 
+    def retained_original(self, conn, *, record_id, scope, conversation_id, now):
+        """在调用方的只读事务内核对同一对话的原件，摘要不能证明原文仍可见。"""
+        snapshot = self._snapshot(conn, record_id, scope, _now=now)
+        if snapshot is None or snapshot[2] != conversation_id:
+            return None
+        source = self._reading_source(snapshot)
+        return source if source.metadata["reading_representation"] == "source" else None
+
     def read_sources(self, *, requests: tuple[tuple[str, str, str], ...], now: int):
         """One bounded batch of exact handles, checked independently, never cached.
 

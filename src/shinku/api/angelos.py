@@ -15,7 +15,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 
 from shinku.angelos.store import WorkbenchStore
 from shinku.angelos.workbench import Workbench
+from shinku.angelos.workbench_presentation import current_turn, project_turn, present_conversation
 from shinku.angelos.host import host_for_assembly
+# 请求取消不代表同步作业退出；资源借用由宿主请求作用域登记到实际完成。
+from shinku.angelos.host_lifecycle import request_thread
 from shinku.angelos.native_picker import NativePicker
 from shinku.frontend import angelos_root
 
@@ -79,7 +82,11 @@ def build_angelos_router(settings, assembly=None, *, host=None):
     def asset(name: str, request: Request):
         try:
             guard(request)
-            if name not in {'app.js', 'app.css', 'context.js', 'layout.js', 'usage.js', 'activity.js', 'log-view.js', 'workspace.js', 'sessions.js', 'editor.js', 'editor.js.LEGAL.txt'}:
+            if name not in {'app.js', 'app.css', 'context.js', 'layout.js', 'usage.js',
+                            'activity.js', 'log-view.js', 'workspace.js', 'sessions.js',
+                            'session-state.js', 'history.js', 'history-controller.js', 'presentation.js',
+                            'artifact-view.js', 'model-selection.js', 'turn-view.js',
+                            'messages.js', 'notifications.js', 'editor.js', 'editor.js.LEGAL.txt'}:
                 return Response(status_code=404)
             return FileResponse(angelos_root() / name, headers={'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff'})
         except Exception as exc:
@@ -95,38 +102,28 @@ def build_angelos_router(settings, assembly=None, *, host=None):
         except Exception as exc:
             return failure(exc)
 
-    def latest_task(c):
-        # 只投影账本归档状态，不解析正文中的完成/失败关键词。
-        if not c['turns']:
-            return None
-        return task_summary(c['turns'][-1])
-
-    def task_summary(t):
-        return {'id': t['id'], 'attempt': (t.get('view') or {}).get('attempt', 1),
-                'stage': t['stage'], 'status': (t.get('view') or {}).get('status', t['stage'])}
-
     @router.get('/angelos/api/bootstrap', response_model=None)
-    def bootstrap(request: Request):
+    def bootstrap(request: Request, compact: bool = False):
         try:
             guard(request)
-            conversations = []
-            for c in store.list('conversation'):
-                # 列表保留可搜索的用户文字，不把所有工具结果重复发送。
-                conversations.append({k: c[k] for k in ('id', 'workspaceId', 'title', 'draft', 'updated')}
-                    | {'search': '\n'.join(t['text'] for t in c['turns']),
-                       # 只投影宿主阶段，侧栏无需拉取每个会话正文或调用模型。
-                       'latestTask': latest_task(c),
-                       'taskStates': [task_summary(t) for t in c['turns'][-50:]],
-                       'modelSettings': c.get('modelSettings'),
-                       'waiting': [dict(t['question'], turnId=t['id']) for t in c['turns'] if t.get('question')],
-                       'activity': next(({'stage': t['stage'], 'status': (t.get('view') or {}).get('status', t['stage'])}
-                           for t in reversed(c['turns']) if t['stage'] in {'preparing', 'submitting', 'executing'}), None)})
+            # 旧页面仍使用 search 字段；轻量客户端可改用按需搜索，均不再解码原会话正文。
+            conversations = store.conversation_summaries(include_search=not compact)
             return response({'token': token, 'workspaces': store.list('workspace'), 'conversations': conversations,
-                'agent': {'workbenchControls': True, 'nativePicker': workbench.native_picker.available,
+                'agent': {'workbenchControls': True, 'keyedConversations': True, 'nativePicker': workbench.native_picker.available,
+                          'historyPaging': True, 'taskProgressQuery': True,
                           'usageStats': hasattr(workbench.host, 'read_usage'),
                           'available': workbench.host is not None,
                           'ready': bool(workbench.host and workbench.host.ready()),
                           'model': workbench.host.model if workbench.host else '未连接 Agent'}})
+        except Exception as exc:
+            return failure(exc)
+
+    @router.get('/angelos/api/conversations', response_model=None)
+    def list_conversations(request: Request, workspaceId: str = '', q: str = '', limit: int = 50, cursor: str = ''):
+        """按需搜索/分页只返回列表元信息；旧会话详情与 bootstrap 默认协议保持。"""
+        try:
+            guard(request)
+            return response(store.conversation_page(workspace=workspaceId, query=q, limit=limit, cursor=cursor))
         except Exception as exc:
             return failure(exc)
 
@@ -149,8 +146,7 @@ def build_angelos_router(settings, assembly=None, *, host=None):
     async def workspace(request: Request, workspace_id: str = ''):
         try:
             data = await body(request)
-            with workbench.lock:
-                return response({'workspace': store.workspace(data, workspace_id or None)})
+            return response({'workspace': workbench.save_workspace(workspace_id, data)})
         except Exception as exc:
             return failure(exc)
 
@@ -260,8 +256,7 @@ def build_angelos_router(settings, assembly=None, *, host=None):
                 raise ValueError('invalid_model_selection')
             if not getattr(workbench.host, 'models', None):
                 raise ValueError('model_controls_unavailable')
-            import asyncio
-            result = await asyncio.to_thread(update_capacity, data, refresh=True)
+            result = await request_thread(request, update_capacity, data, refresh=True)
             return response({'models': result})
         except PermissionError as exc:
             return failure(exc)
@@ -272,7 +267,7 @@ def build_angelos_router(settings, assembly=None, *, host=None):
 
     def update_capacity(data, *, refresh=False):
         with workbench.lock:
-            if any(t['stage'] in {'preparing','submitting','executing'} for c in store.list('conversation') for t in c['turns']):
+            if store.conversation_counts()['busy']:
                 raise ValueError('model_change_busy')
             return workbench.host.update_model_capacity(data, refresh=refresh)
 
@@ -280,8 +275,7 @@ def build_angelos_router(settings, assembly=None, *, host=None):
     async def context_window(request: Request):
         try:
             data = await body(request)
-            import asyncio
-            result = await asyncio.to_thread(update_capacity, data)
+            result = await request_thread(request, update_capacity, data)
             return response({'models': result})
         except PermissionError as exc:
             return failure(exc)
@@ -295,7 +289,7 @@ def build_angelos_router(settings, assembly=None, *, host=None):
         try:
             data = await body(request)
             with workbench.lock:
-                if any(t['stage'] in {'preparing','submitting','executing'} for c in store.list('conversation') for t in c['turns']):
+                if store.conversation_counts()['busy']:
                     raise ValueError('model_change_busy')
                 if not hasattr(workbench.host, 'select_model'):
                     raise ValueError('model_controls_unavailable')
@@ -327,9 +321,23 @@ def build_angelos_router(settings, assembly=None, *, host=None):
         try:
             guard(request)
             # 单独低频读取，不刷新任务、不启动模型、不写入会话/记忆上下文。
-            with workbench.lock:
-                conversation = store.read('conversation', cid)
             reader = getattr(workbench.host, 'read_usage', None)
+            with workbench.lock:
+                if getattr(reader, 'reads_turn_references_only', False) is True:
+                    # 声明只消费身份的内置观察器不需要完整原文；自定义/覆写回调仍获旧输入。
+                    # 同一读事务取得全部轻量引用，不能拿当前浏览器页当作会话累计用量。
+                    with store.reading() as db:
+                        conversation = dict(store.conversation_meta(cid, db=db))
+                        conversation['turns'] = []
+                        after = -1
+                        while True:
+                            window = store.turn_references(cid, after=after, db=db)
+                            conversation['turns'].extend(window['items'])
+                            after = window['next_position']
+                            if after is None:
+                                break
+                else:
+                    conversation = store.read('conversation', cid)
             value = reader(cid, conversation) if callable(reader) else {'available': False}
             view = getattr(workbench.host, 'usage_view', None)
             if view is not None:
@@ -348,7 +356,7 @@ def build_angelos_router(settings, assembly=None, *, host=None):
         try:
             data = await body(request)
             with workbench.lock:
-                c = store.conversation(data.get('workspaceId', 'default'))
+                c = store.conversation(data.get('workspaceId', 'default'), creation_key=data.get('creationKey'))
             if getattr(workbench.host, 'session_models', None):
                 workbench.model_options(c['id'])
                 c = store.read('conversation', c['id'])
@@ -366,8 +374,72 @@ def build_angelos_router(settings, assembly=None, *, host=None):
                 # 只投影最近几轮；进度不落回会话/模型历史，不因轮询制造新的执行事件。
                 for turn in current['turns'][-8:]:
                     turn['live_progress'] = reader(cid, turn)
-            return response({'conversation': current,
-                'attachments': [{k: a[k] for k in ('id', 'name')} for a in store.list('attachment') if a['conversationId'] == cid]})
+            return response({'conversation': present_conversation(current),
+                'attachments': store.attachment_summaries(cid)})
+        except Exception as exc:
+            return failure(exc)
+
+    def history_presentation(value):
+        """只投影当前页中保存的事实；正文版本和任务版本独立，不刷新/改写权威记录。"""
+        return {**value, 'items': [
+            {**row, 'turn': {**row['turn'], 'presentation': project_turn(row['turn'])}}
+            if row.get('turn') is not None else dict(row) for row in value['items']]}
+
+    @router.get('/angelos/api/conversations/{cid}/history', response_model=None)
+    def history(cid: str, request: Request, limit: int = 50, cursor: str = '', q: str = '', order: str = 'desc'):
+        try:
+            guard(request)
+            # GET仅取已经迁移的只读在线窗口；监视器负责进度观察，页面查询不触发模型/归档。
+            return response(history_presentation(store.turns_page(cid, limit=limit, cursor=cursor, query=q, order=order)))
+        except Exception as exc:
+            return failure(exc)
+
+    @router.get('/angelos/api/conversations/{cid}/history/changes', response_model=None)
+    def history_changes(cid: str, request: Request, since: str = '', limit: int = 50, cursor: str = '', q: str = ''):
+        try:
+            guard(request)
+            return response(history_presentation(store.turn_changes(cid, since=since, limit=limit, cursor=cursor, query=q)))
+        except Exception as exc:
+            return failure(exc)
+
+    @router.get('/angelos/api/conversations/{cid}/turns/{turn_id}', response_model=None)
+    def exact_turn(cid: str, turn_id: str, request: Request, if_epoch: str = '', if_revision: str = ''):
+        """页外的活动/待答/最新容量按可信会话引用定位；当前授权仍由原宿主复验。"""
+        try:
+            guard(request)
+            # 条件只描述浏览器已有的原文版本，不是权限或任务版本；仍逐次读取当前投影。
+            if bool(if_epoch) != bool(if_revision) or (if_epoch and
+                    (len(if_epoch) > 128 or not if_revision.isascii() or
+                     not if_revision.isdecimal() or len(if_revision) > 20)):
+                raise ValueError('invalid_turn_query')
+            stored = stored_turn(cid, turn_id)
+            turn = current_turn(workbench, cid, dict(stored))
+            turn['presentation'] = project_turn(turn)
+            reader = getattr(workbench.host, 'read_progress', None)
+            if callable(reader):
+                turn['live_progress'] = reader(cid, turn)
+            # 行版本来自同一次原文读取；其它轮/草稿变化不应废弃这个目标观察。
+            # 随后只读投影的任务版本仍属于 presentation，不能当作存储行版本。
+            # 终态结果可能先于历史原件入账。旧客户端的轻量观察只合并状态字段，
+            # 因此即使原件版本未变化，新正文也必须随完整轮次返回。
+            live_result = (turn.get('result') or {}).get('result_hash')
+            saved_result = (stored.get('result') or {}).get('result_hash')
+            if (if_epoch == stored.epoch and if_revision and int(if_revision) == stored.revision
+                    and live_result == saved_result and turn.get('stage') == stored.get('stage')):
+                # 正文没变时只回动态观察；缺字段显式清空，不能沿用旧问题或旧读取错误。
+                observation = {key: turn.get(key) for key in ('task_id', 'view', 'question',
+                    'task_binding', 'read_error', 'presentation', 'live_progress')}
+                return response({'unchanged': True, 'turn_id': turn_id, 'observation': observation,
+                    'epoch': stored.epoch, 'revision': stored.revision})
+            return response({'turn': turn, 'epoch': stored.epoch, 'revision': stored.revision})
+        except Exception as exc:
+            return failure(exc)
+
+    @router.get('/angelos/api/conversations/{cid}/attachments', response_model=None)
+    def attachments(cid: str, request: Request):
+        try:
+            guard(request)
+            return response({'attachments': store.attachment_summaries(cid)})
         except Exception as exc:
             return failure(exc)
 
@@ -375,7 +447,7 @@ def build_angelos_router(settings, assembly=None, *, host=None):
     async def edit_conversation(cid: str, request: Request):
         try:
             data = await body(request)
-            return response({'conversation': workbench.edit_conversation(cid, data)})
+            return response({'conversation': present_conversation(workbench.edit_conversation(cid, data))})
         except Exception as exc:
             return failure(exc)
 
@@ -384,8 +456,7 @@ def build_angelos_router(settings, assembly=None, *, host=None):
         try:
             guard(request)
             from shinku.angelos.live_activity import turn_snapshot, events
-            import asyncio
-            initial = await asyncio.to_thread(turn_snapshot, workbench, cid)
+            initial = await request_thread(request, turn_snapshot, workbench, cid)
             return StreamingResponse(events(workbench, cid, request, initial), media_type='text/event-stream',
                 headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no', 'X-Content-Type-Options': 'nosniff'})
         except Exception as exc:
@@ -405,13 +476,74 @@ def build_angelos_router(settings, assembly=None, *, host=None):
     # 既有的 tools 路由抢先匹配而返回 404。
     # 路由只接受会话/轮次/调用三元组，不接受浏览器指定 task_id 或路径；
     # 任务归属由存储中的轮次解析，越权与非本机来源直接拒绝。
+    def stored_turn(cid, turn_id):
+        # 会话存在与目标身份在同一只读事务核对；日志和精确轮次读取无需解码其它历史。
+        with store.reading() as db:
+            store.conversation_meta(cid, db=db)
+            try:
+                return store.turn(cid, turn_id, db=db)
+            except ValueError as exc:
+                if str(exc) == 'record_not_found':
+                    raise ValueError('turn_not_found') from exc
+                raise
+
     def log_turn(cid, turn_id):
-        with workbench.lock:
-            conversation = workbench.store.read('conversation', cid)
-            turn = next((t for t in conversation['turns'] if t['id'] == turn_id), None)
-        if turn is None:
-            raise ValueError('turn_not_found')
-        return dict(turn)
+        return dict(stored_turn(cid, turn_id))
+
+    @router.get('/angelos/api/conversations/{cid}/code/{turn_id}', response_model=None)
+    def code_step(cid: str, turn_id: str, request: Request, step: int | None = None,
+                  attempt: int | None = None, edit: bool = False, full: bool = False):
+        try:
+            guard(request)
+            from shinku.angelos.code_receipts import code_receipts, code_target
+            if (edit or full) and step is None:
+                raise ValueError('code_step_unavailable')
+            turn = log_turn(cid, turn_id)
+            def view_current(row):
+                from shinku.angelos.files import digest, text
+                try:
+                    with workbench.lock, workbench.files.lock:
+                        wid, path = code_target(workbench, cid, turn, row, edit=False)
+                        raw = workbench.files.read(workbench.files.root(wid), path)
+                except ValueError as exc:
+                    # 路径已迁移或当前文件不再可读时，仍允许查看已归档的回执。
+                    if str(exc) not in {'code_workspace_unavailable', 'workspace_directory_missing',
+                                        'file_path_outside_workspace', 'file_path_unavailable',
+                                        'file_binary_or_oversized', 'file_type_unsupported'}:
+                        raise
+                    return None
+                if raw is not None:
+                    return {'content': text(raw), 'version': digest(raw), 'editable': False}
+
+            detail = code_receipts(workbench.host, cid, turn, step=step, attempt=attempt,
+                                   open_current=view_current if full and not edit else None)
+            if edit:
+                with workbench.lock, workbench.files.lock:
+                    wid, path = code_target(workbench, cid, turn, detail, edit=True)
+                    file = workbench.files.open(wid, path)
+                    detail['file'] = {k: file[k] for k in ('content', 'version', 'editable')}
+            return response({'code': detail})
+        except Exception as exc:
+            return failure(exc)
+
+    @router.post('/angelos/api/conversations/{cid}/code/{turn_id}', response_model=None)
+    async def save_code(cid: str, turn_id: str, request: Request):
+        try:
+            data = await body(request, limit=4 * 1024 * 1024)
+            from shinku.angelos.code_receipts import code_receipts, code_target
+            if (set(data) != {'step', 'attempt', 'id', 'content', 'version'}
+                    or type(data['step']) is not int or type(data['attempt']) is not int):
+                raise ValueError('invalid_file_edit')
+            with workbench.lock, workbench.files.lock:
+                turn = log_turn(cid, turn_id)
+                detail = code_receipts(workbench.host, cid, turn, step=data['step'], attempt=data['attempt'])
+                if detail['id'] != data['id']:
+                    raise ValueError('code_step_changed')
+                wid, path = code_target(workbench, cid, turn, detail, edit=True)
+                saved = workbench.files.save(wid, path, data['content'], data['version'])
+            return response({'version': saved['version']})
+        except Exception as exc:
+            return failure(exc)
 
     def log_call(cid, turn_id, call_id, request, **kwargs):
         from shinku.angelos.execution_log import LogUnavailable, read_log
@@ -481,11 +613,36 @@ def build_angelos_router(settings, assembly=None, *, host=None):
         except Exception as exc:
             return failure(exc)
 
+    @router.get('/angelos/api/conversations/{cid}/inbox', response_model=None)
+    def read_inputs(cid: str, request: Request):
+        try:
+            guard(request)
+            return response({'rows': workbench.inbox.rows(cid)})
+        except Exception as exc:
+            return failure(exc)
+
+    @router.get('/angelos/api/conversations/{cid}/inbox/{key}', response_model=None)
+    def input_receipt(cid: str, key: str, request: Request):
+        try:
+            guard(request)
+            return response({'receipt': workbench.inbox.receipt(cid, key)})
+        except Exception as exc:
+            return failure(exc)
+
+    @router.post('/angelos/api/conversations/{cid}/inbox', response_model=None)
+    async def change_inputs(cid: str, request: Request):
+        try:
+            data = await body(request)
+            receipt = await request_thread(request, workbench.inbox.change, workbench, cid, data)
+            return response({'receipt': receipt})
+        except Exception as exc:
+            return failure(exc)
+
     @router.post('/angelos/api/conversations/{cid}/messages', response_model=None)
     async def send(cid: str, request: Request):
         try:
             data = await body(request)
-            return response({'conversation': workbench.send(cid, data)})
+            return response({'conversation': present_conversation(workbench.send(cid, data))})
         except Exception as exc:
             return failure(exc)
 
@@ -493,7 +650,52 @@ def build_angelos_router(settings, assembly=None, *, host=None):
     async def control(cid: str, turn_id: str, action: str, request: Request):
         try:
             data = await body(request)
-            return response({'conversation': workbench.control(cid, turn_id, action, data)})
+            return response({'conversation': present_conversation(workbench.control(cid, turn_id, action, data))})
+        except Exception as exc:
+            return failure(exc)
+
+    def subagent_target(cid, turn_id):
+        turn = store.turn(cid, turn_id)
+        family = getattr(workbench.host, 'subagents', None)
+        if family is None or not turn.get('task_id'):
+            raise ValueError('subagents_unavailable')
+        from shinku.agent_runtime.contracts import AgentScope
+        return family, AgentScope(workbench.host.requester, 'angelos:' + cid), turn['task_id']
+
+    @router.get('/angelos/api/conversations/{cid}/turns/{turn_id}/subagents', response_model=None)
+    def subagents(cid: str, turn_id: str, request: Request, child_id: str = ''):
+        try:
+            guard(request)
+            family, scope, parent_id = subagent_target(cid, turn_id)
+            value = family.snapshot(scope, parent_id, child_id=child_id or None)
+            if not child_id:
+                value['children'] = [{k: v for k, v in row.items() if k not in {'context', 'report', 'receipts'}}
+                                     for row in value['children']]
+            return response({'subagents': value})
+        except Exception as exc:
+            return failure(exc)
+
+    @router.post('/angelos/api/conversations/{cid}/turns/{turn_id}/subagents/cancel', response_model=None)
+    async def cancel_subagent(cid: str, turn_id: str, request: Request):
+        try:
+            data = await body(request)
+            if set(data) != {'child_id'} or not isinstance(data['child_id'], str):
+                raise ValueError('invalid_subagent_call')
+            family, scope, parent_id = subagent_target(cid, turn_id)
+            family.snapshot(scope, parent_id, child_id=data['child_id'])
+            def cancel():
+                with family.service._lock:
+                    child = family.service._get(scope, data['child_id'])
+                    return family.service._cancel(scope, family.service._handle(child))
+            return response({'cancellation': await request_thread(request, cancel)})
+        except Exception as exc:
+            return failure(exc)
+
+    @router.post('/angelos/api/conversations/{cid}/compact', response_model=None)
+    async def compact(cid: str, request: Request):
+        try:
+            data = await body(request)
+            return response(workbench.compact(cid, reason=data.get('reason', '')))
         except Exception as exc:
             return failure(exc)
 
@@ -508,7 +710,7 @@ def build_angelos_router(settings, assembly=None, *, host=None):
                     or len(content) > 12000 or not content.strip() or '\0' in content):
                 raise ValueError('attachment_text_required')
             with workbench.lock, store.transaction() as db:
-                store.get(db, 'conversation', cid)
+                store.conversation_meta(cid, db=db)
                 attachment = dict(id=uuid.uuid4().hex, conversationId=cid, name=name, content=content)
                 store.put(db, 'attachment', attachment)
             return response({'attachment': {'id': attachment['id'], 'name': name}})
@@ -527,6 +729,48 @@ def build_angelos_router(settings, assembly=None, *, host=None):
             return Response(data, media_type='application/octet-stream', headers={
                 'Content-Disposition': "attachment; filename*=UTF-8''" + quote(name, safe=''),
                 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
+        except Exception as exc:
+            return failure(exc)
+
+    @router.get('/angelos/api/conversations/{cid}/artifact-history/{turn_id}', response_model=None)
+    def artifact_history(cid: str, turn_id: str, request: Request):
+        try:
+            guard(request)
+            return response({'history': workbench.artifacts.manifest(cid, turn_id)})
+        except Exception as exc:
+            return failure(exc)
+
+    @router.get('/angelos/api/conversations/{cid}/artifact-history/{turn_id}/{attempt}/{result_hash}/{index}', response_model=None)
+    def describe_history(cid: str, turn_id: str, attempt: int, result_hash: str, index: int, request: Request):
+        try:
+            guard(request)
+            return response({'artifact': workbench.artifacts.operate(
+                cid, turn_id, attempt, result_hash, index, operation='describe')})
+        except Exception as exc:
+            return failure(exc)
+
+    @router.get('/angelos/api/conversations/{cid}/artifact-history/{turn_id}/{attempt}/{result_hash}/{index}/download', response_model=None)
+    def download_history(cid: str, turn_id: str, attempt: int, result_hash: str, index: int, request: Request):
+        try:
+            guard(request)
+            name, data = workbench.artifacts.operate(cid, turn_id, attempt, result_hash, index, operation='read')
+            return Response(data, media_type='application/octet-stream', headers={
+                'Content-Disposition': "attachment; filename*=UTF-8''" + quote(name, safe=''),
+                'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
+        except Exception as exc:
+            return failure(exc)
+
+    @router.post('/angelos/api/conversations/{cid}/artifact-history/{turn_id}/{attempt}/{result_hash}/{index}/archive', response_model=None)
+    async def archive_history(cid: str, turn_id: str, attempt: int, result_hash: str, index: int, request: Request):
+        try:
+            data = await body(request)
+            if data:
+                raise ValueError('invalid_artifact_archive_request')
+            # 浏览器只能指定存储中已有的原引用；路径、scope、根目录和资格不接受输入。
+            # async 路由不能直接执行同步磁盘操作；释放工作台锁还不足以保护事件循环。
+            observation = await request_thread(request, workbench.artifacts.operate,
+                cid, turn_id, attempt, result_hash, index, operation='archive')
+            return response({'artifact': observation})
         except Exception as exc:
             return failure(exc)
 

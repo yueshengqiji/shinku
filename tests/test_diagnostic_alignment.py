@@ -71,8 +71,9 @@ def test_log_evidence_and_failure_draft_through_real_service(tmp_path, mode):
         note_response('transport_error'); note_call_failure('service_call', failure)
         return {'kind': 'final', 'text': '暂时无法完成这一步。', 'task_outcome': 'failed'}
     base.call_chat_json = runtime
+    # 旧严格完成门仍须受测，但不靠用户措辞改变默认直接答复模式。
     host = ServiceHost(service, requester='owner', reasoning_path=tmp_path/'reasoning.sqlite3',
-                       diagnostic_units=('fixture.service',))
+                       diagnostic_units=('fixture.service',), reply_delivery=(mode == 'ordinary'))
     if host.service_logs is None:
         service.coordinator.shutdown(wait=True);service.task_store.close()
         pytest.skip('Linux user journal adapter')
@@ -103,9 +104,10 @@ def test_log_evidence_and_failure_draft_through_real_service(tmp_path, mode):
             assert saved['progress']['local_answer_summary']['bound_claims'] == 1
         else:
             assert view['status'] == 'completed', result
-            assert result['verification']['layers']['answer_evidence'] == 'unverified'
+            assert result['verification']['layers']['answer_evidence'] == 'not_reviewed'
             assert result['execution_report']['text'] == answer and len(calls) == 2
-            assert result['verification']['layers']['quality_review'] == 'not_requested'
+            assert result['verification']['layers']['policy'] == 'agent_reply_delivery'
+            assert result['verification']['layers']['goal_completion'] == 'not_verified'
     finally:
         service.coordinator.shutdown(wait=True);service.task_store.close()
 

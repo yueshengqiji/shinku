@@ -36,7 +36,11 @@ def test_features_reports_loaded_cde_with_b_off_without_reading_data(tmp_path, m
     expected["search_keys_enabled"] = False
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
-    assert response.json() == {"ok": True, "configured": expected,
+    result = response.json()
+    configuration = result.pop("configuration")
+    assert configuration["retrieval_path"] == "legacy"
+    assert configuration["execution_health"] == "not_evaluated"
+    assert result == {"ok": True, "configured": expected,
                                "initialized": expected, "effective": expected,
                                "context_projection":{"configured":False,"initialized":False,
                                    "semantic_configured":False,"policy_version":policy.projection.version,

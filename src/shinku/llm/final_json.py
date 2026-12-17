@@ -1,4 +1,4 @@
-"""纯成稿的有界格式恢复；不接收工具、契约或其他内部执行元数据。
+"""纯成稿/等待说明的有界格式恢复；不接收工具、契约或其他内部执行元数据。
 
 只兼容完整对象的text字符串内未转义控制换行。宿主仍核验正文与完成状态；
 原始供应商消息留在原生历史和输出档案，不用修复对象覆盖原文。
@@ -60,6 +60,16 @@ def recover_final_text_json(content, *, discard_task_metadata=False):
         value = json.loads(raw, strict=False, object_pairs_hook=_unique)
     except (ValueError, TypeError, RecursionError):
         return None
+    # 等待说明先检查完整字段集合，不能借下面的元数据丢弃路径洗掉契约或授权。
+    # 只恢复正文换行；reason 仍是有界单行原因，正文也不接收转义后的其他控制字符。
+    if isinstance(value, dict) and value.get('kind') == 'wait':
+        if (set(value) - {'kind', 'text', 'reason'} or not isinstance(value.get('text'), str)
+                or not value['text'].strip() or not isinstance(value.get('reason', ''), str)
+                or len(value.get('reason', '')) > 120
+                or any(ord(c) < 32 for c in value.get('reason', ''))
+                or any(ord(c) < 32 and c not in '\n\r\t' for c in value['text'])):
+            return None
+        return value
     # 已有执行任务允许保留成稿，但忽略模型夹带的旧契约/关联字段。
     # 不能恢复工具参数、权限字段或截断对象；删除元数据不是接纳新契约。
     if discard_task_metadata and isinstance(value, dict):

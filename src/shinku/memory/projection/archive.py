@@ -239,7 +239,7 @@ class ArchiveLocator:
                              OR (t.status='active' AND d.body=t.text AND d.scope=t.scope))
                         AND (? IS NULL OR coalesce(e.created_at,t.created_at)>=?)
                         AND (? IS NULL OR coalesce(e.created_at,t.created_at)<?)
-                        ORDER BY rank LIMIT ?""",
+                        ORDER BY rank, coalesce(e.created_at,t.created_at) DESC, d.record_key LIMIT ?""",
                         (match,*request.allowed_scopes,request.start_at,request.start_at,request.end_at,request.end_at,limit+1)).fetchall()
                     handles.extend((r[0],r[1],"") for r in rows[:limit])
                     coverage["truncated"]=len(rows)>limit
@@ -252,16 +252,21 @@ class ArchiveLocator:
             fallback_tables = () if index_ready and len(indexed)==len(parts) and coverage["state"]=="indexed" else (
                 ("event","memory_events","event_id"),("fact","memory_facts","fact_id"))
             coverage["source_fallback_scan"] = bool(fallback_tables)
+            exact_matches = []
             for kind,table,pk in fallback_tables:
                 deadline.check()
-                rows=conn.execute(f"""SELECT {pk},scope,created_at FROM {table}
+                rows=conn.execute(f"""SELECT {pk},scope,created_at,(instr(lower(text),?)>0) AS exact_match FROM {table}
                     WHERE scope IN ({scopes}) AND status='active' AND ({conditions})
                     AND (? IS NULL OR created_at>=?) AND (? IS NULL OR created_at<?)
-                    ORDER BY created_at DESC LIMIT ?""",
-                    (*request.allowed_scopes,*(p.lower() for p in parts),request.start_at,request.start_at,
+                    ORDER BY exact_match DESC, created_at DESC, {pk} LIMIT ?""",
+                    (request.search_query.lower(),*request.allowed_scopes,*(p.lower() for p in parts),request.start_at,request.start_at,
                      request.end_at,request.end_at,limit+1)).fetchall()
                 coverage[kind+"_truncated"]=len(rows)>limit
                 handles.extend((kind+":"+r[0],r[1],"") for r in rows[:limit])
+                exact_matches.extend((r[2], (kind+":"+r[0], r[1], "")) for r in rows[:limit] if r[3])
+            # 增量索引可能只收录了旧原件，合并精确命中后再限量。
+            if exact_matches:
+                handles = [h for _, h in sorted(exact_matches, key=lambda item: -item[0])] + handles
             coverage["state"]="source_checked" if coverage["state"]=="indexed" else "bounded_source_fallback"
             coverage["candidate_set_untruncated"]=not any(coverage.get(k) for k in ("truncated","event_truncated","fact_truncated"))
         unique=tuple(dict.fromkeys(handles))
@@ -351,7 +356,7 @@ class ArchiveLocator:
                         for row, similarity in zip(eligible, cosine_scores(vector, eligible)):
                             if similarity is None or similarity < self.store.semantic_min_score:
                                 continue
-                            entry=(similarity,row["record_type"]+":"+row["record_id"],row["scope"])
+                            entry=(similarity,row["source_time"],row["record_type"]+":"+row["record_id"],row["scope"])
                             if len(top)<limit:
                                 heapq.heappush(top,entry)
                             elif entry>top[0]:
@@ -366,6 +371,6 @@ class ArchiveLocator:
                 raise
             truncated = True
         # 超时只返回已比较部分的定位符，并显式报告缺口；来源读取仍必须再次验证。
-        return tuple((rid,scope,"") for _,rid,scope in sorted(top,reverse=True)),{
+        return tuple((rid,scope,"") for _,_,rid,scope in sorted(top,reverse=True)),{
             "semantic":"retained_vectors","vector_rows":scanned, "vector_batch_size":batch_size,
             "vector_truncated":truncated,"vector_coverage":"indexed_sources_only"}

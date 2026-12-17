@@ -1,13 +1,14 @@
 """在真实隔离文件系统验证分行、搜索、差异、版本冲突和原修改保留。"""
 from copy import deepcopy
 import hashlib
+import json
 
 import pytest
 
 from shinku.agent.request_scope import RequestScope
 from shinku.tools.execution import ExecutionPolicy, execute_invocation
 from shinku.tools.invocation import ToolInvocation
-from shinku.tools.workspace import build_workspace_tools
+from shinku.tools.workspace import WorkspaceTool, build_workspace_tools
 
 
 def context(session='session', primary='turn', mode='full'):
@@ -72,6 +73,86 @@ def test_absolute_read_has_same_canonical_receipt_without_mutating_arguments(set
     assert not handler.agent_verify_result(receipt=partial, context=context())['result_valid']
     path.write_text('外部修改')
     assert not handler.agent_verify_result(receipt=absolute, context=context())['result_valid']
+
+
+def test_reuse_remains_available_after_other_reads_with_scope_and_path_checks(setup):
+    root, tools = setup
+    tools['workspace_read_lines'] = WorkspaceTool(tools['workspace_read_lines'].access, 'read_lines', reuse_line_reads=True)
+    original = root / 'doc.md'
+    original.write_text('第一段\n第二段\n')
+    args = {'path': original.name, 'line_count': 2}
+    first = updates(run(tools, 'read_lines', args))
+    for i in range(10):
+        note = root / f'note{i}.md'
+        note.write_text('不同文档\n')
+        assert not updates(run(tools, 'read_lines', {'path': note.name})).get('reused_read')
+    narrow = {**args, 'start_line': 2, 'line_count': 1}
+    reuse = updates(run(tools, 'read_lines', narrow))
+    assert reuse['reused_read'] and reuse['text'] == '第二段\n' and reuse['sha256'] == first['sha256']
+    assert not updates(run(tools, 'read_lines', narrow, context(session='other'))).get('reused_read')
+    assert run(tools, 'read_lines', narrow, context(mode='none')).status == 'error'
+    original.rename(root / 'moved.md')
+    original.symlink_to(root / 'moved.md')
+    denied = run(tools, 'read_lines', narrow)
+    assert denied.status == 'error' and '第二段' not in denied.model_feedback
+
+
+def test_cached_pages_cover_original_reread_sequence_without_disk_io(setup, monkeypatch):
+    root, tools = setup
+    tool = WorkspaceTool(tools['workspace_read_lines'].access, 'read_lines', reuse_line_reads=True)
+    tools['workspace_read_lines'] = tool
+    file = root / 'fixture.py'
+    lines = [f'# line {i:03d}\n' for i in range(1, 549)]
+    file.write_text(''.join(lines))
+    args = {'path': file.name}
+    for start in (1, 401):
+        assert run(tools, 'read_lines', {**args, 'start_line': start, 'line_count': 400}).status == 'ok'
+    original = tool.access.read
+
+    def no_body_read(path):
+        pytest.fail(f'复用已覆盖行段时打开了正文 {path}')
+
+    monkeypatch.setattr(tool.access, 'read', no_body_read)
+    # 首两页覆盖全文，交叉、EOF 及不同参数的同版本重复请求都应命中。
+    for start, count in [(157, 250), (1, 160), (400, 160), (1, 300), (301, 260),
+                         (301, 300), (1, 150), (151, 155), (306, 250)]:
+        data = updates(run(tools, 'read_lines', {**args, 'start_line': start, 'line_count': count}))
+        assert data['reused_read'] and data['text'] == ''.join(lines[start-1:start-1+count])
+    assert len(tool.line_reads) == 2
+    stale = {**args, 'start_line': 157, 'line_count': 250}
+    assert tool.cached_line_read_available(stale, context())
+    lines[156] = '# changed\n'
+    file.write_text(''.join(lines))
+    assert tool.previous_line_read_changed(stale, context())
+    denied = run(tools, 'read_lines', stale, {**context(), '_angelos_cache_only_read': True})
+    assert denied.status == 'error' and 'workspace_cached_range_unavailable' in denied.model_feedback
+    monkeypatch.setattr(tool.access, 'read', original)
+    result = updates(run(tools, 'read_lines', stale))
+    assert not result.get('reused_read') and result['text'].startswith('# changed\n')
+
+
+def test_partial_range_projects_missing_lines_when_full_original_is_retrievable(setup):
+    from types import SimpleNamespace
+    from shinku.agent.tool_context import model_tool_content
+    root, tools = setup
+    tools['workspace_read_lines'] = WorkspaceTool(tools['workspace_read_lines'].access, 'read_lines', reuse_line_reads=True)
+    (root/'file.py').write_text('old line A\nnew line B\nold line C\nnew line D\n')
+    for start in (1, 3):
+        assert run(tools, 'read_lines', {'path': 'file.py', 'start_line': start, 'line_count': 1}).status == 'ok'
+    env = run(tools, 'read_lines', {'path': 'file.py', 'line_count': 4})
+    assert updates(env)['new_line_ranges'] == [[2, 2], [4, 4]]
+    full = model_tool_content(env, {'name': 'workspace_read_lines'})
+    assert 'old line A' in full and 'old line C' in full
+    retained = SimpleNamespace(retained_tool_output=lambda *_: {'text': full, 'reference': 'source',
+        'page_chars': 6000, 'remaining_chars': 6000, 'remaining_reads': 1})
+    projected = model_tool_content(env, {'name': 'workspace_read_lines'}, retained)
+    page = json.loads(projected.split('[host receipt]\n', 1)[1])
+    assert page['evidence_view']['material_reference'] == 'source'
+    assert page['data']['state_updates']['new_line_fragments'] == [
+        {'start_line': 2, 'end_line': 2, 'text': 'new line B\n'},
+        {'start_line': 4, 'end_line': 4, 'text': 'new line D\n'}]
+    assert 'old line A' not in projected and 'old line C' not in projected
+    assert 'old line A' in updates(env)['text'] and updates(env)['read_complete']
 
 
 @pytest.mark.parametrize('kind', ['sibling_prefix', 'parent', 'root', 'git', 'file_link', 'directory_link', 'denied'])
@@ -166,6 +247,8 @@ def test_patch_preserves_existing_changes_and_non_target_file(setup):
     (root / 'x.py').write_bytes(b'user edit\r\nvalue=1\r\nend\r\n')
     (root / 'other').write_bytes(b'unrelated')
     p = preview(tools, 'x.py', 'value=1', 'value=2')
+    assert preview(tools, 'x.py', 'value=1', 'value=2')['preview_id'] == p['preview_id']
+    assert preview(tools, 'x.py', 'value=1', 'value=3')['preview_id'] != p['preview_id']
     assert '-value=1' in p['diff'] and '+value=2' in p['diff'] and not p['applied']
     assert b'value=1' in (root / 'x.py').read_bytes()
     args = {'path': 'x.py', 'expected_sha256': p['sha256'], 'preview_id': p['preview_id']}
@@ -270,3 +353,29 @@ def test_real_agent_service_completion_requires_current_written_artifact(setup, 
         assert (root/'x.py').read_text() == '# user edit\nvalue=2\n' and len(counter) == 4
     finally:
         service.coordinator.shutdown(wait=True); service.task_store.close()
+
+
+def test_patch_history_sends_complete_preview_and_write_receipt_once(setup):
+    from dataclasses import replace
+    from shinku.agent.tool_context import model_tool_content
+
+    root, tools = setup
+    path = root / 'module.txt'
+    before = ''.join(f'before_{i:04}\n' for i in range(300))
+    after = before.replace('before_', 'after_')
+    path.write_text(before)
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    preview_result = run(tools, 'preview_patch', {'path': path.name, 'expected_sha256': sha,
+                          'edits': [{'old': before, 'new': after}]})
+    proof = updates(preview_result)
+    assert proof['applied'] is False and after.splitlines()[-1] in proof['diff']
+    applied = run(tools, 'apply_patch', {'path': path.name, 'expected_sha256': sha,
+                                        'preview_id': proof['preview_id']})
+    for result in (preview_result, applied):
+        original = deepcopy(result)
+        text = model_tool_content(result, {})
+        assert json.loads(text.split('[host receipt]\n')[1]) == {'status': 'ok', 'data': result.data}
+        assert text.count(result.model_feedback) == 1 and result == original
+        extra = replace(result, model_feedback=result.model_feedback + '\nextra diagnostic')
+        assert model_tool_content(extra, {}).startswith(extra.model_feedback)
+    assert path.read_text() == after and updates(applied)['artifact_receipts']

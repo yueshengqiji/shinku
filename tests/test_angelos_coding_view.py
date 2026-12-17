@@ -191,7 +191,8 @@ def test_delayed_selection_upload_stays_with_original_conversation(coding):
     page.keyboard.press('Shift+End')
     page.locator('#ask-code:enabled').wait_for()
     pending = []
-    page.route('**/attachments', lambda route: pending.append(route))
+    # 只延迟正在测试的上传；分页会话另有只读附件清单，不应一起悬挂。
+    page.route('**/attachments', lambda route: pending.append(route) if route.request.method == 'POST' else route.continue_())
     page.locator('#ask-code').click()
     deadline = time.monotonic()+5
     while not pending and time.monotonic() < deadline:
@@ -328,3 +329,35 @@ def test_late_native_directory_does_not_overwrite_new_form(coding):
     page.locator('#browse-workspace:enabled').wait_for()
     assert page.locator('#workspace-path').input_value() == '/manual/new'
     assert c.calls == []
+
+
+def test_running_composer_steers_and_withdraws_queued_text(coding):
+    from playwright.sync_api import expect
+
+    c, page = coding, coding.page
+    cid = c.conversation['id']
+    page.locator('#view-chat').click()
+    editor = page.locator('#message-input')
+    editor.fill('HOLD_TASK')
+    page.locator('#send-message').click()
+    try:
+        assert c.entered.wait(5)
+        page.locator('#steer-input').wait_for()
+        editor.fill('第二件事')
+        page.locator('#send-message').filter(has_text='排队').click()
+        expect(editor).to_have_value('')
+        editor.fill('当前任务增加的要求')
+        page.locator('#steer-input').click()
+        expect(editor).to_have_value('')
+        page.locator('#show-inputs').click()
+        queued = page.locator('#input-rows p').filter(has_text='第二件事')
+        queued.get_by_text('撤回', exact=True).click()
+        queued.filter(has_text='已撤回').wait_for()
+        assert {r['text']: r['state'] for r in c.bench.inbox.rows(cid)} == {
+            '第二件事': 'withdrawn', '当前任务增加的要求': 'received'}
+        c.release.set()
+        page.locator('#inputs-dialog').press('Escape')
+        page.locator('#messages').filter(has_text='离线合成回答').wait_for()
+        assert len(c.calls) == 2 and '当前任务增加的要求' in c.calls[-1]['user_prompt']
+    finally:
+        c.release.set()

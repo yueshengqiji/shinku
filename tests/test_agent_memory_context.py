@@ -53,7 +53,7 @@ def test_snapshot_is_added_to_real_prompt_without_copying_arguments_or_reasoning
         state=AgentState(context=ctx)
         prompt=build_execution_prompt(state)
         assert 'Agent-only task memory' in prompt.native_context_update
-        assert 'install-session' in prompt.native_context_update
+        assert 'install-session' not in prompt.native_context_update
         assert 'DO_NOT_EXPORT' not in prompt.native_context_update
 
 
@@ -136,7 +136,7 @@ def test_ninety_percent_summary_retains_agent_memory_controls_and_originals(tmp_
         manager=ContextCompactor(Summarizer(),tmp_path/'compact.sqlite3')
         result=manager.project(payload,bundle(),2,'agent-memory-test')
         assert hard in result['messages'] and control in result['messages'] and payload==original
-        assert 'install-session' in json.dumps(result,ensure_ascii=False)
+        assert 'install-session' not in json.dumps(result,ensure_ascii=False)
 
 
 def test_older_long_answers_are_excerpts_recent_followups_remain_complete(tmp_path):

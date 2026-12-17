@@ -9,10 +9,14 @@ from typing import Any, Callable, Generator
 from shinku.tools.invocation import NATIVE_TOOL_CALL_FIELD
 
 from .response_protocol import (
+    chat_content_enabled,
+    chat_content_reply,
+    incomplete_finish_reason,
     note_finish_reason,
     note_incomplete_response,
     note_response,
     note_response_shape,
+    parse_reply_object,
     plain_reply_enabled,
     recover_final_text,
     recover_plain_reply,
@@ -84,6 +88,7 @@ class _ChatStreamProgress:
     first_chunk_ms: float | None = None
     transport_chunks: int = 0
     finish_reason: str = ""
+    incomplete_reason: str = ""
 
 
 def stream_chat(
@@ -185,11 +190,13 @@ def _consume_chat_stream(request, progress, attempt_budget, *, deps):
         progress.start_at = time.perf_counter()
         progress.stopped_early = False
         progress.early_tool_call = None
-        progress.tool_probe_disabled = False
+        # 公开查询须收完整条决定，流首出现的工具对象也可能只是随后正文里的例子。
+        progress.tool_probe_disabled = plain_reply_enabled() and not request.fallback
         token_usage_seen: set[str] = set()
         budget_context: dict[str, Any] = {}
         progress.latest_usage_response: Any = None
         progress.finish_reason = ""
+        progress.incomplete_reason = ""
         try:
             response = deps.dispatch_completion(
                 bundle=request.bundle,
@@ -200,7 +207,7 @@ def _consume_chat_stream(request, progress, attempt_budget, *, deps):
                     user_prompt=request.user_prompt,
                     temperature=request.temperature,
                     stream=True,
-                    json_mode=True,
+                    json_mode=not chat_content_enabled(),
                     prompt_cache_key=request.prompt_cache_key,
                     user_images=request.user_images,
                     native_tools=request.native_tools,
@@ -214,6 +221,10 @@ def _consume_chat_stream(request, progress, attempt_budget, *, deps):
             yield from _read_stream_events(response, request, progress, token_usage_seen, deps=deps)
         except Exception as exc:
             progress.error = str(exc or "").strip()
+            from .response_protocol import structured_only_enabled, note_call_failure
+            if structured_only_enabled():
+                # 选图错误分类依据真实异常类型；不从错误字符串推断超时或网络原因。
+                note_call_failure("service_call", exc, response_received=response is not None)
             deps.add_metric("errors")
             # 只在还没产出任何内容（连接层失败）时重试一次
             if (stream_attempt < max_stream_attempts and attempt_budget["remaining"] > 0
@@ -222,6 +233,9 @@ def _consume_chat_stream(request, progress, attempt_budget, *, deps):
                 if deps.runtime_policy().stream_retry_delay_seconds:
                     time.sleep(deps.runtime_policy().stream_retry_delay_seconds)
                 continue
+            # 补图查询只记录最终失败的异常类型；重连成功的旧异常不能被说成收尾超时。
+            from .response_protocol import note_image_stream_failure
+            note_image_stream_failure(exc, response_received=response is not None)
         finally:
             progress.cache_usage_reported = deps.record_cache(
                 response,
@@ -241,6 +255,9 @@ def _read_stream_events(response, request, progress, token_usage_seen, *, deps):
         choices = chunk.get("choices", []) if isinstance(chunk, dict) else getattr(chunk, "choices", [])
         for choice in choices or []:
             reason = choice.get("finish_reason") if isinstance(choice, dict) else getattr(choice, "finish_reason", None)
+            if chat_content_enabled() or plain_reply_enabled() or request.user_images:
+                native = choice.get("native_finish_reason") if isinstance(choice, dict) else getattr(choice, "native_finish_reason", None)
+                progress.incomplete_reason = progress.incomplete_reason or incomplete_finish_reason(reason, native)
             if reason:
                 progress.finish_reason = str(reason)
         if progress.first_chunk_ms is None:
@@ -258,6 +275,11 @@ def _read_stream_events(response, request, progress, token_usage_seen, *, deps):
         if not text:
             continue
         progress.raw_parts.append(text)
+        if chat_content_enabled():
+            # 让 QQ 宿主可逐块检查本轮是否仍有效；正文不进入旧 JSON 字段探测器。
+            progress.yielded_any = True
+            yield {"type": "content_progress"}
+            continue
         for event in progress.tap.feed(text):
             progress.yielded_any = True
             yield event
@@ -275,27 +297,30 @@ def _read_stream_events(response, request, progress, token_usage_seen, *, deps):
             break
 
 
-def _parse_stream_reply(raw_text, progress, native_requested, *, deps):
+def _parse_stream_reply(raw_text, progress, native_requested, fallback, *, deps):
     """Prefer native calls, then validated early calls, then the original JSON parser."""
     native_tool_call = deps.assemble_stream_tool_call(progress.native_tool_parts)
     note_response_shape(raw_text, transport="stream", native_call=native_tool_call)
     # 与非流式口径一致：工具调用没有正文是合法结果；只有两者皆无才记为空。
     if native_tool_call is None and not raw_text.strip():
         note_response("empty_response")
+    from .response_protocol import structured_only_enabled, structured_object
+    if structured_only_enabled():
+        # 只交付原样完整选择对象；任何意外原生调用都不变成执行候选。
+        return None if native_tool_call is not None else structured_object(raw_text)
     if native_tool_call is not None:
         deps.add_metric("native_tool_malformed_call" if native_tool_call.get("_malformed") is True else "native_tool_call_extracted")
         parsed = {NATIVE_TOOL_CALL_FIELD: native_tool_call, "tool_call": None}
-    elif native_requested:
-        deps.add_metric("native_tool_no_call")
-        parsed = recover_final_text(raw_text) if progress.finish_reason == "stop" else None
-        if parsed is None:
-            parsed = deps.parse_json(raw_text)
-    elif progress.early_tool_call is not None:
+    elif chat_content_enabled():
+        return None  # 收齐并核对结束原因后才交付正文。
+    elif not native_requested and progress.early_tool_call is not None:
         parsed = {"tool_call": progress.early_tool_call}
     else:
+        if native_requested:
+            deps.add_metric("native_tool_no_call")
         parsed = recover_final_text(raw_text) if progress.finish_reason == "stop" else None
         if parsed is None:
-            parsed = deps.parse_json(raw_text)
+            parsed = parse_reply_object(raw_text, fallback=fallback, legacy_parser=deps.parse_json)
     return parsed
 
 
@@ -303,19 +328,42 @@ def _recover_stream_reply(request, progress, raw_text, parsed, attempt_budget, *
     """Recover within the same budget and discard partial tap state after authoritative rescue."""
     rescue_attempted = False
     rescue_succeeded = False
+    from .response_protocol import structured_only_enabled
+    if structured_only_enabled():
+        if progress.error:
+            note_response("transport_error")
+        elif progress.finish_reason != "stop":
+            note_incomplete_response(progress.finish_reason)
+        elif isinstance(parsed, dict):
+            note_response("json_object")
+            return dict(parsed), False, False
+        else:
+            note_response("parse_invalid")
+        return dict(request.fallback), False, False
+    if chat_content_enabled():
+        if progress.error:
+            note_response("transport_error")
+        elif progress.incomplete_reason or progress.finish_reason not in {"stop", "tool_calls"}:
+            note_incomplete_response(progress.incomplete_reason or progress.finish_reason)
+        elif parsed is not None:
+            note_response("native_call")
+            return parsed, False, False
+        else:
+            return chat_content_reply(raw_text, progress.finish_reason) or dict(request.fallback), False, False
+        return dict(request.fallback), False, False
     if plain_reply_enabled():
         # The task host owns its single format repair. No hidden non-stream
         # rescue, partial-field reconstruction, or extra provider request here.
         if progress.error:
             note_response("transport_error")
             return dict(request.fallback), False, False
-        if progress.finish_reason not in {"stop", "tool_calls"}:
-            note_incomplete_response(progress.finish_reason)
+        if progress.incomplete_reason or progress.finish_reason not in {"stop", "tool_calls"}:
+            note_incomplete_response(progress.incomplete_reason or progress.finish_reason)
             return dict(request.fallback), False, False
         if isinstance(parsed, dict):
             note_response("native_call" if NATIVE_TOOL_CALL_FIELD in parsed else "json_object")
             return dict(parsed), False, False
-        candidate = recover_plain_reply(raw_text)
+        candidate = recover_plain_reply(raw_text, finish_reason=progress.finish_reason)
         if candidate is not None:
             deps.add_metric("chat_json_plain_text_recoveries")
             return candidate, False, False
@@ -352,6 +400,11 @@ def _recover_stream_reply(request, progress, raw_text, parsed, attempt_budget, *
         deps.note_parse_failure(raw_text, phase="stream_chat_json")
         parsed = dict(request.fallback)
     else:
+        # 与非流式回包一致，标记完整解析的原始答复；补救请求有自己的回执。
+        if (request.user_images and not rescue_attempted and not progress.error and not progress.incomplete_reason
+                and progress.finish_reason == "stop" and NATIVE_TOOL_CALL_FIELD not in parsed
+                and progress.early_tool_call is None):
+            note_response("json_object")
         parsed = dict(parsed)
     return parsed, rescue_attempted, rescue_succeeded
 
@@ -366,7 +419,7 @@ def _finish_chat_stream(request, progress, native_requested, attempt_budget, *, 
     raw_text = "".join(progress.raw_parts)
     # 正常停止也须记录结束标记；仅在异常分支记它会使空 SSE 无法与损坏正文区分。
     note_finish_reason(progress.finish_reason)
-    parsed = _parse_stream_reply(raw_text, progress, native_requested, deps=deps)
+    parsed = _parse_stream_reply(raw_text, progress, native_requested, request.fallback, deps=deps)
     parsed, rescue_attempted, rescue_succeeded = _recover_stream_reply(
         request, progress, raw_text, parsed, attempt_budget, deps=deps,
     )

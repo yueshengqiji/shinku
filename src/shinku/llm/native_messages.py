@@ -19,7 +19,15 @@ MAX_NATIVE_HISTORY_MESSAGES = 4096
 
 
 class NativeProtocolError(ValueError):
-    """A static error code; never include provider text or credentials."""
+    """静态宿主协议错误码；不包含供应商正文、地址或凭据。
+
+    支持可选携带结构化安全诊断字典（detail），供上层展示或归档，
+    str(exc) 始终保持纯净的机器错误代号。
+    """
+    def __init__(self, code: str, detail: Mapping[str, Any] | None = None):
+        super().__init__(str(code))
+        self.code = str(code)
+        self.detail = dict(detail) if isinstance(detail, Mapping) else None
 
 
 def _value(item: Any, key: str, default=None):

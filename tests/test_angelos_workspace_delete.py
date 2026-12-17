@@ -20,7 +20,11 @@ def test_delete_preserves_conversations_drafts_attachments_receipts_files_and_sc
     w = post(client, '/workspaces', {'name': '历史项目', 'path': str(tmp_path), 'description': '原约束'})['workspace']
     cid = post(client, '/conversations', {'workspaceId': w['id']})['conversation']['id']
     post(client, f'/conversations/{cid}/messages', {'text': '生成合成文件', 'request_key': 'before'})
-    turn = deepcopy(wait(client, cid)['turns'][0])
+    shown = deepcopy(wait(client, cid)['turns'][0])
+    turn = deepcopy(bench.store.read('conversation', cid)['turns'][0])
+    # 删除前后比较全部持久化原件；新增展示字段仅在HTTP，不能削弱回执/约束保留断言。
+    assert 'presentation' not in turn and shown['presentation']['available']
+    assert shown == {**turn, 'presentation': shown['presentation']}
     post(client, f'/conversations/{cid}', {'draft': '未发送草稿', 'title': '原会话标题'})
     post(client, f'/conversations/{cid}/attachments', {'name': '资料.txt', 'data': 'cHJlc2VydmU='})
     attachments = bench.store.list('attachment'); calls = host.tool.calls; preparations = host.preparations

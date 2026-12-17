@@ -123,6 +123,65 @@ def test_saved_answer_survives_restart_before_resume(tmp_path):
     finally: close(service)
 
 
+@pytest.mark.parametrize('restart', [False, True])
+def test_answer_resumes_after_reading_retained_material(tmp_path, restart, monkeypatch):
+    class ReaderRuntime(Runtime):
+        def call_chat_json(self, **kwargs):
+            if not self.calls:
+                task, = service.task_store.read_scoped_page(
+                    requester='owner', session='angelos:one', limit=1)['items']
+                source, = task['material_package']['items']
+                self.decisions.insert(0, {'tool_call': {'type': 'task_material_read',
+                    'reference': source['reference'], 'offset': 0, 'length': 64}})
+            return super().call_chat_json(**kwargs)
+
+    service, _, _, runtime = service_at(tmp_path, ReaderRuntime([WAIT, FINAL]), materials=True)
+    try:
+        port = ServiceHost(service, requester='owner', reply_delivery=True).port('one')
+        submitted = port.submit(AgentTurnRequest('material-question', '整理合成资料，稍后由我选语言',
+                                                history_context='合成历史资料。'))
+        view = settled(port, submitted.task_id)
+        handle = handle_from(view)
+        question = port.question(handle.task_id)
+        assert view['status'] == 'waiting_user' and len(runtime.calls) == 2
+        task = service.task_store.get(handle.task_id, requester='owner', session='angelos:one')
+        call, = task['tool_calls']
+        assert call['name'] == 'task_material_read' and call['status'] == 'ok'
+
+        if restart:
+            # 模拟答案已保存但接续被拒，重启后从原问题重试同一个答案。
+            authorize = service.authorize
+            service.authorize = lambda s, t, op: (
+                replace(authorize(s, t, op), resume_safe=False) if op == 'resume' else authorize(s, t, op))
+            with pytest.raises(AgentBoundaryError, match='resume_effects_unconfirmed'):
+                port.answer_question(handle, question_id=question['id'], text='中文')
+            close(service)
+            service, _, _, runtime = service_at(tmp_path, Runtime([FINAL]), materials=True)
+            port = ServiceHost(service, requester='owner', reply_delivery=True).port('one')
+            assert port.question(handle.task_id)['answer_text'] == '中文'
+            handle = handle_from(port.status(handle.task_id))
+        model_calls = len(runtime.calls)
+        before = service.task_store.get(handle.task_id, requester='owner', session='angelos:one')
+        reads = service.materials.read_receipts(before)
+        with monkeypatch.context() as scoped:
+            def unexpected_limits(_):
+                pytest.fail('recovery review must not initialize material limits')
+            scoped.setattr(service.materials, 'limits', unexpected_limits)
+            review = port.recovery(handle)
+        assert review['status'] == 'continuable', review['reasons']
+        assert [(row['tool'], row['status']) for row in review['checks']] == [
+            ('task_material_read', 'repeatable_read')]
+        assert service.task_store.get(handle.task_id, requester='owner', session='angelos:one') == before
+        port.answer_question(handle, question_id=question['id'], text='中文')
+        assert settled(port, handle.task_id)['status'] == 'completed'
+        port.answer_question(handle, question_id=question['id'], text='中文')
+        after = service.task_store.get(handle.task_id, requester='owner', session='angelos:one')
+        assert after['execution_attempt'] == 2 and len(after['material_supplements']) == 1
+        assert after['tool_calls'] == [call] and service.materials.read_receipts(after) == reads
+        assert len(runtime.calls) == model_calls + 1 and '中文' in runtime.calls[-1]['user_prompt']
+    finally: close(service)
+
+
 @pytest.mark.parametrize('tampered', [False, True])
 def test_answer_keeps_real_effect_verification_and_never_replays_write(tmp_path, tampered):
     from test_agent_recovery import write, FINAL as VERIFIED

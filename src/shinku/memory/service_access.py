@@ -91,10 +91,12 @@ def owner_memory_allowed(
         return deps.is_master_user(sender)
     if "group" not in kind:
         return False
-    if not bool(meta.get("shinku_involved") or meta.get("owner_memory_eligible")):
-        return False
-    # Mentioning/quoting the owner is not authority to write their private
-    # library. Related third-party speech remains in the original group.
+    # 主人本人在群聊中的发言（以及真红回复主人的轮次，或显式标记合资格的轮次）
+    # 允许沉淀进主人共享记忆（private:master），以便私聊无缝承接群聊热点。
+    # 必须要求发送者（或被回复的主管 requester_id）为主人本人，非主人发言严格拦截在原群聊作用域。
+    if str(role or "").strip().lower() == "assistant":
+        if not bool(meta.get("shinku_involved") or meta.get("owner_memory_eligible")):
+            return False
     return deps.is_master_user(sender)
 
 

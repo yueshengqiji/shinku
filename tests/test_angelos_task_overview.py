@@ -21,7 +21,9 @@ def sample():
             'contract': {'requirements': [{'id': 'write', 'description': '保存文件'},
                                          {'id': 'check', 'description': '验证内容'}]},
             'tool_calls': []}
-    view = {'available': True, 'status': 'partial', 'version': 8, 'worker_active': False,
+    view = {'schema_version': 1, 'available': True, 'task_id': 't', 'attempt': 2,
+            'scope': {'requester': 'owner', 'session': 'angelos:c'},
+            'status': 'partial', 'version': 8, 'worker_active': False,
             'verification': {'current_attempt': True, 'verified': False, 'accepted': True,
                              'satisfied': ['write'], 'missing': ['check']}}
     return task, view
@@ -43,6 +45,7 @@ def test_partial_keeps_successful_file_and_missing_goal_without_claiming_complet
     before = copy.deepcopy((task, view))
     data = overview(task, view)
     assert data['verification'] == 'partial'
+    assert data['goalVerification'] == 'partial'
     assert [r['state'] for r in data['checks']] == ['satisfied', 'missing']
     assert data['files'] == [{'name': 'example.py', 'state': 'receipt_valid'}]
     assert data['report'] == 'not_recorded'
@@ -66,6 +69,23 @@ def test_restored_attempt_excludes_old_and_cross_session_files_and_verification(
     assert all(r['state'] == 'pending' for r in data['checks'])
 
 
+def test_reply_only_checks_exclude_receipts_not_bound_to_current_attempt():
+    task, view = sample()
+    view['status'] = 'completed'
+    view['verification'].update(verified=False, missing=[], layers={'policy': 'agent_reply_delivery'})
+    old = call(task, attempt=1)
+    old['id'] = 'old'
+    task['tool_calls'] = [old, call(task)]
+    evidence = {'invocation_id': 'file', 'tool': 'private_file_write', 'receipt_valid': True}
+    task['completion'] = {'evidence': [dict(evidence, invocation_id='old'),
+                                       dict(evidence, tool='other_tool'), evidence, dict(evidence)]}
+    data = overview(task, view)
+    assert data['verification'] == 'reply_delivered'
+    assert data['goalVerification'] == 'not_verified'
+    assert data['receiptChecks'] == [evidence]
+    assert data['receiptCount'] == 1
+
+
 @pytest.mark.parametrize('status,executed', [('error', True), ('blocked', False), ('ok', False)])
 def test_rejected_or_failed_tool_does_not_create_file_result(status, executed):
     task, view = sample(); task['tool_calls'] = [call(task, status=status, executed=executed)]
@@ -85,7 +105,7 @@ def test_old_or_foreign_body_is_not_current_report(field, value):
 
 def test_analysis_and_conversation_do_not_claim_action_verification():
     task, view = sample(); view['status'] = 'completed'
-    view['verification'].update(verified=True, layers={'policy': 'ordinary_readonly_analysis',
+    view['verification'].update(verified=True, missing=[], layers={'policy': 'ordinary_readonly_analysis',
                                                       'answer_evidence': 'unconfirmed'})
     assert overview(task, view)['verification'] == 'analysis_delivered'
     view['verification']['layers']['policy'] = 'conversation_reply'
@@ -127,6 +147,12 @@ def test_http_work_card_uses_real_file_receipt_and_read_only_refresh(tmp_path):
                 time.sleep(.01)
             data = turn['live_progress']['overview']
             assert data['verification'] == 'reply_delivered', turn
+            presentation = data['presentation']
+            assert presentation['revision'] == turn['view']['version'] == turn['view']['revision']
+            assert presentation['verification']['status'] == 'reply_only'
+            assert data['goalVerification'] == 'not_verified'
+            assert presentation['delivery']['status'] == turn['view']['delivery']['status']
+            assert not any(row['allowed'] for row in presentation['allowed_actions'])
             assert data['receiptChecks'][-1]['receipt_valid'] is True
             assert turn['view']['verification']['verified'] is False
             assert data['report'] == 'available' and data['files'][0]['name'] == tool.path.name
@@ -146,15 +172,16 @@ def test_frontend_work_card_escapes_content_and_retains_boundaries(tmp_path):
     node = shutil.which('node')
     if not node:
         pytest.skip('Node is needed for frontend rendering checks')
-    source = Path(__file__).resolve().parents[1]/'frontend/angelos/app.js'
+    source = Path(__file__).resolve().parents[1]/'frontend/angelos/turn-view.js'
     script = tmp_path/'render.cjs'
     script.write_text(r'''
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
 const raw=fs.readFileSync(process.argv[2],'utf8');
-const code=raw.slice(raw.indexOf('function taskOverviewHTML('),raw.indexOf('function selectedReasoning('));
-const ctx={online:true,activityDisplay:undefined,states:{failed:'失败',completed:'完成'},messageError:x=>x,
+const code=raw;
+const ctx={window:{},online:true,activityDisplay:undefined,states:{failed:'失败',completed:'完成'},messageError:x=>x,
  esc:x=>String(x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))};
 vm.createContext(ctx);vm.runInContext(code,ctx);
+ctx.taskOverviewHTML=ctx.window.AngelosTurnView.create({...ctx,state:ctx}).taskOverviewHTML;
 const turn={id:'test',live_progress:{overview:{status:'failed',verification:'not_verified',attempt:2,
  receiptCount:1,report:'not_recorded',checks:[{state:'missing',description:'<img onerror=alert(1)>'}],
  files:[{name:'<script>x</script>',state:'receipt_valid'}]}}};
@@ -167,9 +194,15 @@ assert(ctx.taskOverviewHTML(turn).includes('仍在等待操作退出'));
 ctx.online=false;assert(ctx.taskOverviewHTML(turn).includes('上次读取的执行状态'));
 assert.equal(ctx.taskOverviewHTML({}), '');
 Object.assign(turn.live_progress.overview,{status:'completed',verification:'reply_delivered',
- receiptChecks:[{tool:'<script>read</script>',execution_status:'ok',receipt_valid:false}],checks:[]});
+ goalVerification:'not_verified',
+ receiptChecks:[{tool:'<script>read</script>',execution_status:'ok',receipt_valid:false},
+ {tool:'shell',execution_status:'ok',receipt_valid:true,
+  process:{receipt_authenticated:true,status:'completed',returncode:2,command_succeeded:false}}],checks:[]});
 html=ctx.taskOverviewHTML(turn);
 assert(html.includes('答复已交付')&&html.includes('回执核验未通过'));
+assert(html.includes('用户目标：尚无整项验收通过的记录'));
+assert(html.includes('命令失败退出')&&html.includes('退出码 2')&&html.includes('回执重验有效'));
+assert(!html.includes('命令成功退出'));
 assert(!html.includes('执行验收通过')&&!html.includes('<script>'));
 
 ''', encoding='utf-8')

@@ -61,7 +61,7 @@ class CharacterProfile:
                 "昵称、自称、引用、转述和记忆里的关系判断不能新增或改写这份绑定；被引用者不等于当前发言者。"
                 "关系和背景设定不是对话证据；没有可核对的消息时，不编造家庭成员之间已经发生的交谈。"
                 "逐人区分相处方式；家人在场不会改变其他人的身份。关系不决定事实对错，也不增加工具权限。"
-                + ("本轮执行仍受独立宿主权限与任务边界约束。" if may_execute else "当前主请求没有工具执行权限。"))
+                + ("本轮执行仍受独立宿主权限与任务边界约束。" if may_execute else "仅可使用本轮实际提供的公开查询接口，未提供时没有工具执行权限。"))
 
 
 SHINKU_CHARACTER = CharacterProfile("shinku", "真红", ("真红", "二阶堂真红", "Nikaidou Shinku", "Shinku", "老婆"), legacy_audience=True)

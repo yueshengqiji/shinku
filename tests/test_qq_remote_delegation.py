@@ -30,15 +30,23 @@ class CatalogueOnly:
     def execute(self, **kwargs): raise AssertionError('delegated work must not execute in Bot')
 
 
-def bridge_for(tmp_path, remote, replies, *, expression=None, asynchronous=False, master='fixture'):
+def bridge_for(tmp_path, remote, replies, *, expression=None, asynchronous=False, master='fixture', search=None):
     service, tool, runtime, gateway, client, base = remote
     chat, sent = Chat(replies), []
     commands = QQCommandState(agent_enabled=True, permission_mode='ultra')
     coordinator = AgentTaskCoordinator(max_workers=1)
     store = AgentTaskStore(tmp_path/'bot-tasks.sqlite3')
     connection = DelegationConnection(client.endpoint, 'shinku', SECRET, poll_seconds=.02, wait_seconds=5)
+    registry = ToolRegistry({tool.tool_type: CatalogueOnly(tool)})
+    capabilities = {}
+    if search is not None:
+        from shinku.qq.daily_reads import daily_read_capabilities
+        registry.register(search)
+        catalogue = daily_read_capabilities(search=search.tool_type, page='page', clock='clock',
+            browser_status='browser', processes='processes', network='network')
+        capabilities[search.tool_type] = catalogue[search.tool_type]
     bridge = QQAgentBridge(runtime=chat, system_prompt='SYNTHETIC_SHINKU_PERSONA',
-        tool_host=ToolHost(ToolRegistry({tool.tool_type:CatalogueOnly(tool)})),
+        tool_host=ToolHost(registry), chat_read_capabilities=capabilities,
         command_state=commands, task_store=store, task_coordinator=coordinator,
         master_user_ids=(master,), owner_gate_required=True,
         task_contract_enabled=True, tool_decision_mode='task', delegation=connection,
@@ -133,6 +141,36 @@ def test_direct_chat_does_not_submit_and_delegation_choice_has_no_category_gate(
         assert '宿主提供的当前Angelos能力' in chat.calls[-1]['user_prompt']
         assert 'demo_file' in chat.calls[-1]['user_prompt']
         assert 'demo_file' not in rules
+    finally:
+        close(store, coordinator)
+
+
+def test_explicit_executor_precedes_available_search_on_first_decision(remote, tmp_path):
+    """两个入口同时可用：检查实际首轮引导、远端提交回执及本地读取次数。"""
+    from test_qq_public_query_fast_track import SourceTool
+    search = SourceTool('private_web_search')
+    service, *_ = remote
+    goal = '核实示例项目是否仍在维护。'
+    bridge, chat, _, store, coordinator = bridge_for(tmp_path, remote, [
+        {'kind': 'final', 'text': '还没有核实。'}, submit(goal=goal)], search=search)
+    try:
+        bridge(turn(goal, message_id='topic'))
+        request = '让 Angelos 帮你查一下。'
+        bridge(turn(request, message_id='assign'))
+        assert len(chat.calls) == 2
+        options = chat.calls[-1]
+        instructions = ''.join(options['system_extra_blocks'])
+        assert '用户明确指定由Angelos执行新目标时，首个动作使用agent_task_submit' in instructions
+        assert '失败后再委托时遵守该条件' in instructions
+        tools = {row['function']['name']: row['function']['description'] for row in options['native_tools']}
+        assert 'submit it first' in tools['agent_task_submit']
+        assert '未指定执行者' in tools['private_web_search']
+        assert not search.calls
+        reference, = bridge.delegation._rows(SCOPE)
+        task = service.task_store.get(reference['task_id'], requester=SCOPE.requester, session=SCOPE.session)
+        assert task['requests'][0]['text'] == request
+        assert any(row.get('id') == 'caller_goal' and row.get('content') == goal
+                   for row in task['source_data'])
     finally:
         close(store, coordinator)
 
@@ -359,3 +397,48 @@ def test_replayed_resume_message_cannot_start_another_attempt(remote,tmp_path,mo
         assert repeated.reason=='delegation_duplicate'
         assert client.port(SCOPE).status(task_id)['attempt']==2 and tool.calls==0
     finally:close(store,coordinator)
+
+
+@pytest.mark.parametrize("target", ["topic", "foreign", "revoked"])
+def test_group_assignment_binds_only_selected_original_question(remote, tmp_path, target):
+    from test_qq_visual_provenance import Harness, message
+    from shinku.qq.agent_call import scope_for_turn
+    from shinku.agent.loop import AgentState
+    from shinku.agent.planner import LLMPlanner
+    from shinku.agent.request_scope import RequestScope
+    from test_qq_public_query_fast_track import SourceTool
+
+    topic, assignment = "示例项目目前还在运营吗？", "让 Angelos 帮你查一下。"
+    window = Harness()
+    window.receive(message("foreign", "guest", "另一个群的问题", group="elsewhere"), scheduled=False)
+    window.receive(message("topic", "guest", topic), scheduled=False)
+    request = window.receive(message("assign", "owner", assignment))
+    search = SourceTool("private_web_search")
+    bridge, chat, _, store, coordinator = bridge_for(tmp_path, remote, [submit(
+        topic_message_id="topic" if target == "revoked" else target)], master="owner", search=search)
+    scope, _ = scope_for_turn(request)
+    if target == "revoked":
+        original = chat.call_chat_json
+        def revoke(**kwargs):
+            response = original(**kwargs)
+            window.dispatcher.revoke_visual_source("group", "g", "topic")
+            return response
+        chat.call_chat_json = revoke
+    try:
+        bridge(request)
+        assert topic in chat.calls[0]["user_prompt"] and "另一个群的问题" not in chat.calls[0]["user_prompt"]
+        rows = bridge.delegation._rows(scope)
+        assert not search.calls
+        if target != "topic":
+            assert not rows
+            return
+        row, = rows
+        task = remote[0].task_store.get(row["task_id"], requester=scope.requester, session=scope.session)
+        assert task["requests"][0]["text"] == assignment
+        source, = [v for v in task["source_data"] if v["id"] == "referenced-question"]
+        assert source["content"] == topic and source["reference"] == "qq-message:topic"
+        verified_goal = LLMPlanner._research_goal(AgentState(context={"agent_task_state": task,
+            "agent_request_scope": RequestScope(scope.requester, scope.session, "assign", (("assign", assignment),))}))
+        assert assignment in verified_goal and topic in verified_goal
+    finally:
+        close(store, coordinator)

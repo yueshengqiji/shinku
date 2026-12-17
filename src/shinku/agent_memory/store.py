@@ -4,7 +4,7 @@
 软链接、硬链接、外来表或宽松文件权限拒绝，不尝试修复/迁移外来库。
 索引和记忆同事务更新；忘记留下无正文墓碑，自动经验索引不能使其复活。
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -186,6 +186,18 @@ class AgentMemoryStore:
         if source.get('session') and source.get('task_id'):
             return canonical_hash([source['session'],source['task_id']])
         return None
+
+    def forgotten_tasks(self, principal, workspace, session, task_ids):
+        """一次读取同一工作区的撤销索引，避免每条历史各开一个数据库事务。"""
+        with self.lock:
+            self._paths()
+            with closing(sqlite3.connect(self.path.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+                self._identity(db)
+                keys = {row[0] for row in db.execute(
+                    'SELECT source_key FROM forgotten_sources WHERE principal=? AND workspace=?',
+                    (principal, workspace))}
+        return {task_id for task_id in task_ids
+                if self.source_key({'session': session, 'task_id': task_id}) in keys}
 
     def source_forgotten(self, principal, workspace, session, task_id):
         key = self.source_key({'session':session,'task_id':task_id})

@@ -261,7 +261,9 @@ def test_actual_qq_execution_to_paragraph_expression_and_delivery_is_once_only(t
             assert record['delivery']['status'] == 'sent' and tool.calls == 1
             assert record['delivered_content']['content_complete']
             actual = '\n'.join(part.text for msg in sent for part in msg.segments if part.kind == 'text')
-            assert actual == record['text'] and '\n\n' in actual
+            # 已核验段落保留在表达档案，QQ 断句仅改变气泡间的换行。
+            assert actual.replace('\n', '') == record['text'].replace('\n', '')
+            assert '\n\n' in record['text'] and len(sent) > 2
             sent_before = len(sent)
             assert sent_before == len(record['delivery']['message_ids']) > 0
             assert len(calls) == 2 and record['canonical_result'] == result

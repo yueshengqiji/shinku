@@ -43,6 +43,7 @@ from shinku.persona import PersonaDocument, PersonaLoadError, load_persona
 from shinku.tasks.coordinator import AgentTaskCoordinator
 from shinku.tools.execution import ExecutionPolicy
 from shinku.tools.registry import ToolRegistry
+from shinku.tools.shinku_journal import ShinkuJournalTool
 
 from .agent_bridge import QQAgentBridge, QQMessageSender
 from .chat_flow import ChatFlowController
@@ -195,6 +196,8 @@ def assemble_qq_agent(
             raise QQAgentConfigError(str(exc)) from exc
     if memory_service is not None and effective_tool_host.registry.get("memory_search") is None:
         effective_tool_host.registry.register(MemorySearchTool(memory_service), name="memory_search")
+    if effective_tool_host.registry.get("tool_shinku_journal") is None:
+        effective_tool_host.registry.register(ShinkuJournalTool(), name="tool_shinku_journal")
     chat_read_capabilities = assembly_tools.memory_read_capabilities(
         chat_read_capabilities, memory_service, effective_tool_host)
     task_coordinator = AgentTaskCoordinator(

@@ -34,7 +34,7 @@ ANSWER = ('程序入口：app.py 提供 build_service(config)，返回包含 mod
 
 
 @contextmanager
-def project_run(root, *, boundary='none', max_requests=12):
+def project_run(root, *, boundary='none', max_requests=12, reply_delivery=False):
     workspace = root / 'workspace'; workspace.mkdir()
     for name, text in FILES.items():
         (workspace / name).write_text(text)
@@ -84,7 +84,8 @@ def project_run(root, *, boundary='none', max_requests=12):
         with native_sdk(responder) as (runtime, calls):
             service.executor.profile = replace(service.executor.profile, runtime=runtime,
                 runtime_meters_budget=True, native_tool_history=True)
-            host = ServiceHost(service, requester='owner', diagnostic_units=())
+            # 来源/完成门用例显式选择严格宿主；默认直接交付的同一真实读取链在下方单独覆盖。
+            host = ServiceHost(service, requester='owner', diagnostic_units=(), reply_delivery=reply_delivery)
             port = host.port('one')
             request = '完整读取合成工作区的三个文件，说明入口、配置作用和有依据的维护建议。不修改文件。工作区路径：' + str(workspace)
             handle = port.submit(AgentTurnRequest('project', request))
@@ -100,8 +101,9 @@ def project_run(root, *, boundary='none', max_requests=12):
         service.task_store.close()
 
 
-def test_absolute_three_file_analysis_reaches_delivery_without_path_retry(tmp_path):
-    with project_run(tmp_path) as (view, result, task, calls):
+@pytest.mark.parametrize('reply_delivery', [True, False], ids=['direct', 'strict'])
+def test_absolute_three_file_analysis_reaches_delivery_without_path_retry(tmp_path, reply_delivery):
+    with project_run(tmp_path, reply_delivery=reply_delivery) as (view, result, task, calls):
         assert view['status'] == 'completed', json.dumps(result, ensure_ascii=False)
         assert result['verification']['accepted'] and result['execution_report']['text'] == ANSWER
         assert len(calls) == result['budget']['requests'] == 2

@@ -21,8 +21,13 @@ from .reply_models import QQAgentReply
 
 
 DELEGATION_GUIDANCE = (
-    '你可以直接回答、使用本轮可用能力，或委托独立Angelos。结合当前完整目标、对话和已有任务自主选择。'
-    '需要查证且本轮已提供相应只读能力时，优先自行读取并回答；不必为一次状态、记忆或公开事实查询新建委托。'
+    # 执行者是当前请求的一部分。只有用户把选择留给真红时，才比较自行读取与委托。
+    '先判断当前用户把工作交给谁。用户明确指定由Angelos执行新目标时，首个动作使用agent_task_submit，'
+    '即使自己能查也不先试查或等待轮数。根据紧邻对话补全“查一下”等追问的对象，把完整目标交接。'
+    '承接前文时用topic_message_id选中对应的原问题；多个对象确实无法区分时询问用户。'
+    '指定的是已有任务时沿用下面的续接接口。仅提及、引用、讨论或否定委托不等于指派；'
+    '用户要求先自己尝试、失败后再委托时遵守该条件。'
+    '用户未指定执行者时，结合当前目标、对话和已有任务自主选择；简单查证优先使用本轮获准的只读能力。'
     '读取失败或来源受阻时保留真实缺口，不能借委托绕过拒绝；普通对话仍可直接回应。'
     '能力目录说明当前可用接口，不是固定的任务分类表；不要依赖关键词、来源数量、步骤数或文字长短决定委托。'
     '需要委托时使用agent_task_submit，传完整目标；原始请求与宿主绑定资料会完整交接，执行步骤由Angelos规划。'
@@ -150,6 +155,8 @@ class QQDelegationHost:
         scope, _ = scope_for_turn(prepared.turn)
         context = prepared.context
         context['_agent_delegation_host'] = True
+        reader = prepared.turn.delegation_topics
+        context['_delegation_topics'] = reader() if reader else {}
         from .delegation_context import TaskContextSnapshot
         rows = []
         for row in self._rows(scope, recent_limit=3):
@@ -204,6 +211,15 @@ class QQDelegationHost:
                 raise AgentBoundaryError('host_authorization_denied')
             operation = calls[0].name.removeprefix('agent_task_')
             port = self.client.port(scope)
+            topic_sources = []
+            topic_id = calls[0].arguments.get('topic_message_id')
+            if operation == 'submit' and topic_id:
+                offered = selection.context.get('_delegation_topics', {}).get(topic_id)
+                current = turn.delegation_topics() if turn.delegation_topics else {}
+                if not offered or current.get(topic_id) != offered:
+                    raise AgentBoundaryError('delegation_topic_unavailable')
+                topic_sources.append({'id': 'referenced-question', 'content': offered,
+                    'reference': 'qq-message:' + topic_id})
             # 先持久占用原消息，再做有副作用的控制请求。重放相同消息不能
             # 用新的当前版本再次恢复；响应未知也保留引用，由新消息显式核实。
             if operation not in {'status', 'result'}:
@@ -230,8 +246,10 @@ class QQDelegationHost:
                 history = [{'role': r['role'], 'content': str(r.get('content') or '')}
                            for r in selection.initial_transcript if r.get('role') in {'user', 'assistant'}]
                 goal = calls[0].arguments.get('goal', '')
+                if goal:
+                    topic_sources.append({'id': 'caller_goal', 'content': goal, 'reference': 'advisory_not_authority'})
                 request = AgentTurnRequest(key, original, history_context=json.dumps(history, ensure_ascii=False),
-                    sources=({'id': 'caller_goal', 'content': goal, 'reference': 'advisory_not_authority'},) if goal else ())
+                    sources=tuple(topic_sources))
                 row = {'request_key': key, 'goal': original, 'status': 'submitting',
                        'file_delivery': selection.context.get('agent_delegation_capabilities', {}).get('host_file_delivery') is True,
                        'task_id': 'agent:' + canonical_hash([scope.requester, scope.session, key])[:32]}
@@ -306,6 +324,9 @@ class QQDelegationHost:
             return self._start(selection, scope, row)
         except AgentBoundaryError as exc:
             bridge._trace(selection.trace_id, 'agent_delegation', status='blocked', reason=exc.code)
+            if exc.code == 'delegation_topic_unavailable':
+                return self._deliver(turn, '我没能核对你指的那条原消息。请引用一下要查的问题，我再交给 Angelos。',
+                                     'blocked', exc.code, selection.trace_id)
             return self._deliver(turn, '委托请求未能继续：' + exc.code + '。没有切换到本地重新执行。',
                                  'blocked', exc.code, selection.trace_id)
 
@@ -329,8 +350,9 @@ class QQDelegationHost:
             except Exception:
                 self.bridge.trace_store.finish(selection.trace_id, status='failed', reason='delegation_worker_failed')
                 raise
-            self.bridge.trace_store.finish(selection.trace_id, reply=reply)
-            self.bridge._conversation_finish(selection.trace_id, reply)
+            if reply.delivery_status != 'pending_local':
+                self.bridge.trace_store.finish(selection.trace_id, reply=reply)
+                self.bridge._conversation_finish(selection.trace_id, reply)
             return AgentTaskOutcome('completed' if reply.agent_status == 'completed' else 'blocked',
                                     error=reply.reason, metadata={'delegated': True, 'agent_task_id': row['task_id']})
         self.bridge.task_coordinator.submit(run, task_id=work_id, goal=row['goal'],
@@ -368,7 +390,10 @@ class QQDelegationHost:
                     QQFileDelivery(self.bridge).forward(scope, selection.turn, port, row['task_id'],
                         lambda: self._guard(selection.turn, revision) or ('agent_canceled' if cancel.is_set() else ''))
                 source = port.handoff(row['task_id'])
-                row.update(attempt=source['attempt'], version=source['version'], status=source['execution']['status'])
+                status = source['execution']['status']
+                if selection.turn.conversation_type == 'desktop' and row['status'] != status:
+                    self.bridge._trace(selection.trace_id, 'desktop_agent_status', status=status)
+                row.update(attempt=source['attempt'], version=source['version'], status=status)
                 self._save(scope, row)
                 if source['execution']['result_available']:
                     return self._publish(selection, scope, row, source, revision)

@@ -23,9 +23,13 @@ class QQAgentReply:
     reason: str = ""
     delivery: DeliveryResult | None = None
     background_task_id: str = ""
+    emotion: str = ""
+
+    # 仅终端适配器消费结构化提议，普通正文永远不会被解释为操作。
+    terminal_action: dict | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "agent_status": self.agent_status,
             "final_text": self.final_text,
             "sent": self.sent,
@@ -34,3 +38,6 @@ class QQAgentReply:
             "delivery": self.delivery.as_dict() if self.delivery is not None else None,
             "background_task_id": self.background_task_id,
         }
+        if self.emotion:
+            payload["emotion"] = self.emotion
+        return payload

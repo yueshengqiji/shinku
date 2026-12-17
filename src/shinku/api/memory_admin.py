@@ -37,8 +37,10 @@ def build_memory_admin_router(service: Any) -> APIRouter:
         effective = {name: configured[name] and initialized[name] for name in names}
         projection = getattr(service, "projection", None)
         projection_policy = getattr(policy, "projection", None)
+        from shinku.memory.configuration import configuration_status
         return JSONResponse({"ok": True, "configured": configured, "initialized": initialized,
-                             "effective": effective, "context_projection": {
+                             "effective": effective, "configuration": configuration_status(service),
+                             "context_projection": {
                                  "configured": bool(getattr(projection_policy, "enabled", False)),
                                  "initialized": projection is not None,
                                  "semantic_configured": bool(getattr(projection_policy, "semantic_enabled", False)),

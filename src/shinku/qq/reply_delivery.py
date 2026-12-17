@@ -53,6 +53,7 @@ class QQReplyPublication:
     expression_id: str = ""
     result_hash: str = ""
     publication_guard: Callable[[], str] | None = None
+    emotion: str = ""
 
 
 @dataclass(frozen=True)
@@ -117,7 +118,7 @@ class _DeliveryProgress:
 
 def _publication_block_reason(publication):
     # 普通新消息在生成中交给已有群聊审查；实际每段发送前仍须覆盖最新游标，避免漏掉更正。
-    if publication.turn.ambient_reply_reviewed:
+    if publication.turn.ambient_reply_reviewed or getattr(publication.turn, 'terminal_image_history', None) is not None:
         if reason := publication.turn.suppression_reason("publish"):
             return reason
     if publication.publication_guard is None:
@@ -177,14 +178,16 @@ def deliver_qq_reply(
         # HTTP 适配器在响应体成功写出后确认送达；此处只有候选正文，不调用 QQ。
         if plan.turn.local_delivery is None:
             return QQAgentReply(publication.agent_status, final_text=plan.final_text,
-                                delivery_status="dry_run", reason="local_delivery_unavailable")
+                                delivery_status="dry_run", reason="local_delivery_unavailable",
+                                emotion=publication.emotion)
         return plan.turn.local_delivery(publication, deps)
     if deps.sender is None:
         # 离线或无发送器时记录干运行，绝不假装 QQ 已真实送达
         deps.finish_chat_flow(plan.turn, plan.final_text, expanded=plan.expanded,
                               track=publication.track_chat_flow)
         return QQAgentReply(publication.agent_status, final_text=plan.final_text,
-                            delivery_status="dry_run", reason=publication.reason or "sender_not_configured")
+                            delivery_status="dry_run", reason=publication.reason or "sender_not_configured",
+                            emotion=publication.emotion)
 
     attempt = _TransportAttempt(publication, plan, deps, deps.sender)
     segment_total = attempt.run()
@@ -201,7 +204,8 @@ def deliver_qq_reply(
         deps.finalize_usage(publication, receipt.delivered_text)
     return QQAgentReply(publication.agent_status, final_text=plan.final_text, sent=True,
                         delivery_status="sent", reason=publication.reason,
-                        delivery=DeliveryResult(True, "sent", receipt.message_ids))
+                        delivery=DeliveryResult(True, "sent", receipt.message_ids),
+                        emotion=publication.emotion)
 
 
 def _prepare_delivery(
@@ -228,16 +232,15 @@ def _prepare_delivery(
         quote_id = ""
     turn = replace(turn, response_mention_ids=tuple(response_mentions))
     final_text = mentions.render_mention_markers(internal_text, targets, allow_group=allow_mentions)
-    shaped = deps.reply_host.shape(internal_text, user_message=turn.combined_text) if not preserve_facts else None
+    shaped = deps.reply_host.shape(internal_text, user_message=turn.combined_text,
+                                  preserve_facts=True) if preserve_facts else deps.reply_host.shape(
+                                      internal_text, user_message=turn.combined_text)
     # Questions awaiting authorization and command acknowledgements are whole
     # interactive messages. Ordinary reports share the sentence boundary.
     keep_as_one_message = agent_status in {"waiting_user", "waiting_background", "command"}
-    # Receipt-bound fact blocks must not pass through stylistic rewrites such
-    # as voice phrase cleanup or punctuation stripping. Use the same transport
-    # and routing, with each immutable block as one readable message.
-    # A paragraph separator belongs inside a valid text bubble. Splitting it
-    # into an empty send incorrectly marks an otherwise complete result partial.
-    segments = tuple(re.split(r"(?<!\n)\n(?!\n)", internal_text)) if preserve_facts else (internal_text,) if keep_as_one_message else tuple(shaped.messages)
+    # 事实保真只禁止正文改写，不绕过断句；分段继续走同一发送、撤销检查和回执路径。
+    # 断句器过滤空段，避免段落空行形成一次失败发送。
+    segments = (internal_text,) if keep_as_one_message else tuple(shaped.messages)
     expanded = bool(shaped and shaped.expanded) if not keep_as_one_message else False
     return _DeliveryPlan(turn, final_text, segments or (internal_text,), targets,
                          allow_mentions, tuple(response_mentions), quote_id, expanded)

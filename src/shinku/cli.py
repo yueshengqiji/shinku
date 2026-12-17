@@ -1,6 +1,9 @@
 """命令行入口。
 
-两个子命令，各有明确用途：
+命令行提供本地聊天和宿主管理：
+
+``shinku chat``
+    打开真红的独立终端聊天，连接已经运行的真红后端。
 
 ``shinku doctor``
     把本次解析到的配置**打出来**并建立运行目录。它的价值是"可验证"——
@@ -323,6 +326,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("doctor", help="打印解析到的配置并建立运行目录")
 
+    chat = sub.add_parser("chat", help="在终端和真红聊天")
+    chat.add_argument("--endpoint", help="真红本机 HTTP 地址，默认使用本机后端端口")
+    chat.add_argument("--session", default="日常", help="桌面聊天会话名，重复使用可延续宿主上下文")
+    chat.add_argument("--portrait", help="自定义本地头像图片路径")
+
     serve = sub.add_parser("serve", help="启动一个服务")
     serve.add_argument("--service", dest="service", default="backend", choices=names.SERVICE_NAMES)
 
@@ -352,6 +360,16 @@ def main(argv: Sequence[str] | None = None, *, agent_bindings=None) -> int:
         return 2
     load_project_env()
 
+    if args.command == "chat":
+        try:
+            from .terminal_chat import run_chat
+        except ModuleNotFoundError as exc:
+            if (exc.name or "").split(".")[0] not in {"httpx", "PIL", "prompt_toolkit"}:
+                raise
+            print('请先在项目目录安装终端聊天依赖 pip install -e ".[chat]"', file=sys.stderr)
+            return 2
+        endpoint = args.endpoint or f"http://127.0.0.1:{names.service_port('backend')}"
+        return run_chat(endpoint, args.session, args.portrait)
     if args.command == "doctor":
         return _cmd_doctor()
     if args.command == "serve":

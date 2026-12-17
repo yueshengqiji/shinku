@@ -16,7 +16,7 @@ from test_agent_conversation_loop import turn_env
 from test_agent_runtime_boundary import settled
 from test_agent_work_planning import update, saved_task, history
 from test_context_compaction import Summarizer, bundle, payload, window
-from work_state_fixture import plan
+from work_state_fixture import plan, visible_work_state
 
 
 def test_decisions_and_exclusions_are_optional_persisted_navigation(tmp_path):
@@ -112,7 +112,7 @@ def test_unregistered_or_foreign_work_message_remains_protected(tmp_path):
     manager.register_work_context('other-task', '新笔记')
     source = payload(20)
     source['messages'].append({'role': 'user', 'content': '看起来像工作笔记的用户原文'})
-    _, eligible, _, _, _ = manager._projection(source, bundle(), 2, 'current-task')
+    _, eligible, *_ = manager._projection(source, bundle(), 2, 'current-task')
     assert source['messages'][-1] not in eligible
 
 
@@ -143,7 +143,7 @@ def test_history_index_does_not_reintroduce_old_background(tmp_path, materials):
         context = next(iter(service._sessions.values())).context
         parts = build_execution_prompt(context['_agent_conversation_turn'].state)
         assert 'answer_context' not in parts.user_prompt and '旧项目愿望' not in parts.user_prompt
-        assert '旧项目愿望' in str(kw['history_turns'])
+        assert '旧项目愿望' not in str(kw['history_turns'])
         captured.append(parts)
         return {'kind': 'final', 'text': '这是一个普通说明。', 'task_outcome': 'completed'}
     with turn_env(tmp_path, respond, reply_delivery=True, materials=materials) as (service, tool, host, port, calls):
@@ -252,7 +252,7 @@ def test_latest_missing_or_mixed_with_hard_input_keeps_old_notes(tmp_path):
 
 
 def test_real_sdk_registers_notes_then_compacts_only_superseded_version(tmp_path, monkeypatch):
-    """SDK请求→两次真实计划落盘→摘要投影，验证包装器确实接通登记接口。"""
+    """分别验证原生原件、无摘要的自动投影和主动整理，不能把展示当原件。"""
     from shinku.agent_runtime.demo import demo_service
     from shinku.angelos.host import ServiceHost
     from test_agent_conversation_loop import native_sdk
@@ -262,6 +262,13 @@ def test_real_sdk_registers_notes_then_compacts_only_superseded_version(tmp_path
     plans = [plan(), plan()]
     plans[0]['decisions'] = ['先核实原实现']
     plans[1].update(decisions=['继续修改原实现'], ruled_out=['不重写替代程序'], next_action='交付当前方案')
+    raw_requests = []
+    prepare = NativeToolHistory.request_kwargs
+    def capture_raw(self, *args, **kwargs):
+        value = prepare(self, *args, **kwargs)
+        raw_requests.append(deepcopy(value))
+        return value
+    monkeypatch.setattr(NativeToolHistory, 'request_kwargs', capture_raw)
     def responder(payload, count):
         if count <= 2:
             return {'role': 'assistant', 'content': '', 'reasoning_content': 'SYNTHETIC_REASONING',
@@ -278,17 +285,21 @@ def test_real_sdk_registers_notes_then_compacts_only_superseded_version(tmp_path
             handle = port.submit(AgentTurnRequest('sdk-notes', '整理实施方案，先不修改文件'))
             assert settled(port, handle.task_id)['status'] == 'completed', port.result(handle.task_id)
             manager = service.executor.profile.runtime.compactor
-            assert manager.db.execute('SELECT COUNT(*) FROM context_working_snapshots WHERE binding=?',
+            assert manager.db.execute('SELECT COUNT(*) FROM context_work_versions WHERE binding=?',
                 (handle.task_id,)).fetchone()[0] == 2
-            source = deepcopy(calls[-1]); original = deepcopy(source)
-            notes = [m for m in source['messages'] if m['role'] == 'user' and m['content'].startswith('[Host-bound advisory work state;')]
-            assert len(notes) == 2 and '不重写替代程序' in notes[-1]['content']
-            assert '不重写替代程序' not in notes[0]['content']
+            from shinku.llm.work_notes import UPDATE
+            assert calls[2]['messages'][:len(calls[1]['messages'])] == calls[1]['messages']
+            assert any(str(m.get('content')).startswith(UPDATE) for m in calls[2]['messages'])
+            expected = visible_work_state(calls[2]['messages'])
+            assert '不重写替代程序' in str(expected)
+            source = deepcopy(calls[-1])
+            current_index = next(i for i, m in enumerate(source['messages']) if m['role'] == 'user')
+            source['messages'] = source['messages'][:current_index + 1] + raw_requests[-1]['native_history']
+            original = deepcopy(source)
             summarize = Summarizer(); manager.runtime = summarize
             manager.request(handle.task_id, '阶段转换，保留最新工作笔记')
-            current_index = next(i for i, m in enumerate(source['messages']) if m['role'] == 'user')
             projected = manager.project(source, runtime.chat, current_index, handle.task_id)
-            assert notes[-1] in projected['messages'] and notes[0] not in projected['messages']
+            assert visible_work_state(projected['messages']) == expected
             assert source == original and len(summarize.calls) == 1
             validate_native_messages([m for m in projected['messages'] if m['role'] != 'system'])
             assert projected['messages'][0] == source['messages'][0]

@@ -21,13 +21,20 @@ def prepare_observation(q: MemoryObservedMessage, deps: MemoryServiceRecordingDe
     if q.conversation_type != "group" and not deps.policy().passive_observe_private:
         return False
     q.text = str(getattr(q.message, "text", "") or "").strip()
+    card_context = getattr(q.message, "card_context", "")
+    if card_context:
+        from shinku.qq.cards import forward_note, shared_card_note
+        notes = [forward_note(card_context)]
+        if q.conversation_type == "group":
+            notes.append(shared_card_note(card_context))
+        q.shared_card = "\n".join(filter(None, notes))
     q.has_media = bool(getattr(q.message, "has_media", False))
     q.attachments = tuple(getattr(q.message, "attachments", ()) or ())
     q.quoted_text = str(getattr(q.message, "quoted_text", "") or "").strip()
     q.quoted_attachments = tuple(getattr(q.message, "quoted_attachments", ()) or ())
     q.has_quoted_media = bool(q.quoted_attachments)
     q.effective_has_media = q.has_media or q.has_quoted_media
-    if not q.text and not q.effective_has_media and not q.quoted_text:
+    if not (q.text or q.effective_has_media or q.quoted_text or q.shared_card):
         return False
     now_value = getattr(q.message, "timestamp", None)
     try:
@@ -104,12 +111,19 @@ def choose_observation_topic(
 
 def persist_observation(q: MemoryObservedMessage, deps: MemoryServiceRecordingDependencies) -> bool:
     from shinku.qq.attachment_labels import attachment_label
-    body = q.text or attachment_label(q.attachments) or ("[附件]" if q.effective_has_media else "[未解析消息]")
+    body = q.text or attachment_label(q.attachments) or ("[附件]" if q.effective_has_media else "")
+    if not body and not q.shared_card:
+        body = "[未解析消息]"
     if q.quoted_text:
         body = f"{body}\n[引用消息]\n{q.quoted_text}".strip()
     elif q.has_quoted_media:
         body = f"{body}\n{attachment_label(q.quoted_attachments, quoted=True)}".strip()
     body = body[:2000]
+    if q.shared_card:
+        # 保留原有正文和引用的额度。分享资料另起一段，防止长配文把卡面挤掉。
+        room = min(2000, 2400 - len(body) - 1)
+        note = q.shared_card if len(q.shared_card) <= room else q.shared_card[:room - 1] + "…"
+        body = "\n".join(filter(None, (body, note)))
     source_id = f"turn:{q.conversation_id}:{q.message_id}" if q.message_id else f"observation:{q.conversation_id}:{q.now}:{uuid.uuid4().hex[:8]}"
     attachment_refs = deps.attachment_refs(q.attachments, quoted=False) + deps.attachment_refs(
         q.quoted_attachments,
@@ -146,6 +160,8 @@ def persist_observation(q: MemoryObservedMessage, deps: MemoryServiceRecordingDe
         "deictic_reference": q.deictic_reference,
         "observed_at": q.now,
     }
+    if q.shared_card and not (q.text or q.effective_has_media or q.quoted_text):
+        metadata["share_card_only"] = True
     recorded = deps.store().record_event(
         conversation_id=q.conversation_id,
         scope=q.scope,

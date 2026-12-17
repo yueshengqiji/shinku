@@ -135,3 +135,35 @@ def test_normal_chat_does_not_add_a_repair_review():
     host, _, _ = bridge(runtime)
     result = host.handle_turn(turn("老婆你说句话"))
     assert result.agent_status == "completed" and len(runtime.calls) == 1
+
+
+def test_technical_note_direct_reply_is_delivered_without_action_block():
+    note = (
+        "# Synthetic command runner notes\n"
+        "## Root cause\n"
+        "导致模型在此之后只能使用 private_shell 来实现修改文件的效果...\n"
+        "我现在已经对 gemini 进行了优化..."
+    )
+    thought_reply = "原来是这样，优化之后执行链路应该就顺畅了。"
+    runtime = Runtime(final(thought_reply))
+    host, search, reader = bridge(runtime)
+    result = host.handle_turn(turn(note))
+    assert result.agent_status == "completed"
+    assert result.final_text == thought_reply
+    assert "还没有得到实际执行和核验" not in result.final_text
+    assert not search.calls and not reader.calls
+
+
+def test_technical_note_with_false_action_claim_is_still_blocked():
+    note = (
+        "# Synthetic command runner notes\n"
+        "这里记录一下技术背景。"
+    )
+    false_claim = "我已经修改完成了所有配置。"
+    runtime = Runtime(final(false_claim))
+    host, search, reader = bridge(runtime)
+    result = host.handle_turn(turn(note))
+    assert result.agent_status == "failed"
+    assert result.reason == "direct_reply_unverified"
+    assert "还没有得到实际执行和核验" in result.final_text
+    assert false_claim not in result.final_text

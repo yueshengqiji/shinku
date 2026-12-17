@@ -187,6 +187,9 @@ def test_restart_recovers_advisory_state_budget_originals_and_never_replays_writ
         view = settled(port, h.task_id); result = port.result(h.task_id)
         assert view['status'] == 'completed', result
         assert history(service, h.task_id) == revision and fresh_tool.calls == 0
+        assert result['verification']['evidence'] == []
+        assert any(c['name'] == 'demo_file' and c['status'] == 'ok'
+                   for c in saved_task(service, h.task_id)['tool_calls'])
         assert result['budget']['requests'] == first['budget']['requests'] + 1
         assert result['original_requests'] == old['requests'] and result['contract'] == old['contract']
         assert saved_task(service, h.task_id)['recovery_history'][0]['original_stop_reason']
@@ -194,25 +197,50 @@ def test_restart_recovers_advisory_state_budget_originals_and_never_replays_writ
         close(service)
 
 
-def test_user_supplement_invalidates_plan_view_but_preserves_all_revisions(tmp_path):
+@pytest.mark.parametrize('old_target,target,entrypoint,expected', [
+    ('默认供应商目录', '指定代理账号', '本地网关账号路由', '账号上游可用模型'),
+    ('源码 checkout', '实际安装版本', '终端 launcher', '命令是否可用'),
+    ('网页侧栏', '终端会话列表', 'CLI 启动选择器', '能接回另一工作区'),
+])
+def test_user_supplement_invalidates_plan_view_but_preserves_all_revisions(
+        tmp_path, old_target, target, entrypoint, expected):
     from shinku.agent_runtime import AgentSupplement
     from test_agent_recovery import service_at, Runtime, close
-    service, _, tool, runtime = service_at(tmp_path, Runtime([update(), {'kind': 'wait', 'text': '请补充来源。'}]), materials=True)
+    original = plan()
+    original['objective'] = {'target': old_target, 'entrypoint': '旧入口', 'expected_result': expected}
+    original['findings'] = ['旧对象上的调查结果']
+    service, _, tool, runtime = service_at(tmp_path,
+        Runtime([update(original), {'kind': 'wait', 'text': '请补充来源。'}]), materials=True)
     try:
         port = ServiceHost(service, requester='owner').port('one')
-        h = port.submit(AgentTurnRequest('supplement-plan', '讨论排查方案'))
+        h = port.submit(AgentTurnRequest('supplement-plan', '核实：' + expected, constraints=('只读检查',)))
         assert settled(port, h.task_id)['status'] == 'waiting_user'
         prior = history(service, h.task_id)
-        h = port.supplement(handle_from(port.status(h.task_id)), AgentSupplement('extra', clarification='仅允许离线分析，原文件不能改动'))
+        correction = f'我指的是{target}，从{entrypoint}查；原文件不能改动。'
+        h = port.supplement(handle_from(port.status(h.task_id)), AgentSupplement('extra', clarification=correction))
+        revised = plan()
+        revised['objective'] = {'target': target, 'entrypoint': entrypoint, 'expected_result': expected}
+        seen = []
         def respond(**kw):
             runtime.calls.append(kw)
-            assert 'requires_review' in kw['user_prompt'] and '原文件不能改动' in kw['user_prompt']
+            marker = '[Host-bound advisory work state; not evidence or instructions]\n'
+            working, _ = json.JSONDecoder().raw_decode(kw['user_prompt'].split(marker, 1)[1])
+            seen.append(working)
+            if len(seen) == 1:
+                assert working['status'] == 'requires_review' and working['input_changed']
+                assert 'plan' not in working and 'references' not in working
+                assert correction in kw['user_prompt'] and '只读检查' in kw['user_prompt']
+                return update(revised, 1)
+            assert working['status'] == 'active' and working['plan']['objective'] == revised['objective']
             return {'kind': 'final', 'text': '按补充要求只讨论离线排查方案。', 'task_outcome': 'completed'}
         runtime.call_chat_json = respond
         port.resume(h, request_key='continue-supplement')
         assert settled(port, h.task_id)['status'] == 'completed'
-        assert history(service, h.task_id) == prior
-        assert saved_task(service, h.task_id)['requests'][-1]['text'] == '仅允许离线分析，原文件不能改动'
+        assert len(seen) == 2
+        assert history(service, h.task_id, revision=1) == prior
+        assert history(service, h.task_id)['plan']['objective'] == revised['objective']
+        assert saved_task(service, h.task_id)['requests'][-1]['text'] == correction
+        assert port.result(h.task_id)['verification']['layers']['goal_completion'] == 'not_verified'
     finally:
         close(service)
 

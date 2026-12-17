@@ -15,6 +15,8 @@ PHASES = {
     'control': '控制指令', 'preparation': '上下文准备', 'memory': '记忆准备',
     'approval': '审批处理', 'routing': '路由决策', 'execution': '执行切片',
     'planning': '执行规划', 'tool': '工具调用', 'verification': '目标核验',
+    'material_check': '任务材料核对', 'task_snapshot': '任务状态保存',
+    'prompt_build': '执行上下文组装',
     'answer_review': '答案审查', 'candidate_review': '候选资料审查',
     'compaction': '上下文压缩', 'expression': '结果表达',
     'expression_check': '表达核验', 'delivery': '交付处理',

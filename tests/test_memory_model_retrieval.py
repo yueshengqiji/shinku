@@ -142,8 +142,8 @@ def test_host_only_grants_builtin_opted_in_reader_and_preserves_explicit_capabil
     host = ToolHost(ToolRegistry({"memory_search":handler}))
     caps = memory_read_capabilities(None,memory,host)
     assert set(caps) == {"memory_search"}
-    # 主模型读取最多三次，补查仍使用同一轮的当前授权与预算。
-    assert caps["memory_search"].max_calls == 3
+    # 首读后最多补一次，补查仍使用同一轮的当前授权与预算。
+    assert caps["memory_search"].max_calls == 2
     assert set(audited_handlers(host.registry.view(),caps)) == {"memory_search"}
     narrower = replace(caps["memory_search"],max_calls=1,max_result_bytes=1000)
     assert memory_read_capabilities({"memory_search":narrower},memory,host)["memory_search"] is narrower
@@ -191,7 +191,7 @@ def test_task_entry_can_request_cold_memory_without_starting_execution(tmp_path,
             return super().call_chat_json(**options)
     chat = ReadingChat([{"kind":"tool","tool_call":{"name":"memory_search","arguments":{"query":"Oriole 77","mode":"retrieve","limit":4,
         "recorded_time":{"start":"","end":""}}}},
-                        {"kind":"final","text":text}])
+                        {"action":"answer"}, {"kind":"final","text":text}])
     bridge = boundary_bridge(svc,execution_tool,chat,chat_read_capabilities=caps,memory_service=memory,
                              master_user_ids=("owner",))
     try:
@@ -202,7 +202,7 @@ def test_task_entry_can_request_cold_memory_without_starting_execution(tmp_path,
         assert not executor.calls and not execution_tool.calls
         assert not svc.task_store.candidates(requester="owner",session="private:owner")
         assert any(spec["function"]["name"] == "memory_search" for spec in chat.calls[0]["native_tools"])
-        assert len(chat.calls) == 2  # existing main tool turn, answer, source-use review
+        assert len(chat.calls) == 3 and result.final_text == text
         assert "laboratory prototypes only" in chat.calls[1]["user_prompt"]
     finally:
         svc.coordinator.shutdown(wait=True)
@@ -259,7 +259,7 @@ def test_assembly_installs_model_memory_read_capability(tmp_path, monkeypatch):
         assert bridge.sender is None
         assert bridge.memory_service.policy.projection.retrieval_strategy == "model"
         assert "memory_search" in bridge.chat_read_capabilities
-        assert bridge.chat_read_capabilities["memory_search"].max_calls == 3
+        assert bridge.chat_read_capabilities["memory_search"].max_calls == 2
     finally:
         result.task_coordinator.shutdown(wait=True)
         result.bridge.memory_service.projection.stop()

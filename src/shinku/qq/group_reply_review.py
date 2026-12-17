@@ -75,6 +75,8 @@ def review_group_reply(turn, decision, *, context, model, trace_id, available_to
     projection = context.get("_projection")
     evidence = str(projection.get("rendered", "")) if isinstance(projection, Mapping) else str(context.get("group_context", ""))
     calls = decision.invocations or ((decision.invocation,) if decision.invocation else ())
+    from .daily_reads import context_reply
+    chat_fallback = context_reply(calls[0].arguments) if len(calls) == 1 else ""
     from .group_participation import GROUP_PARTICIPATION_GUIDANCE, recent_receipts
     rows = recent_receipts(turn, context)
     try:
@@ -96,7 +98,7 @@ def review_group_reply(turn, decision, *, context, model, trace_id, available_to
         "historical_context_not_execution_proof": evidence[:12000],
         "own_executed_tasks_same_requester_session": tasks[:3],
         "tools_available_this_turn_only": bool(available_tool_names),
-        "candidate_reply": decision.text[:4000],
+        "candidate_reply": (chat_fallback or decision.text)[:4000],
         "candidate_tool_names": [c.name for c in calls],
     }
     binding = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()

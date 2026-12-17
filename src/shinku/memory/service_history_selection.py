@@ -1,14 +1,31 @@
-"""Service responsibilities: queries."""
+"""自动承接与显式读取的历史选材。
+
+仅共用逐作用域读取/去重；日期、层集合、邻近事件与回退仍由各入口决定。
+授权范围来自上游查询准备阶段，本模块不扩大范围，也不改变存储读取副作用。
+"""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
-
 from .service_models import MemoryServiceQueriesDependencies
-
-
 from .service_query_models import MemoryInspectionQuery, MemoryTurnQuery
+
+
+def _read_scopes(
+    scopes: tuple[str, ...], read: Callable[..., Any], *,
+    limit: int, merge: Callable[..., tuple[Any, ...]], **filters: Any,
+) -> tuple[Any, ...]:
+    """依次读已授权范围，再按原来源规则合并；每个范围与最终结果均保留原预算。
+
+    过滤条件由调用方持有，避免自动承接/显式读取的不同层集合与日期规则互相渗透。
+    不提前截断或并行读：相同来源的优先级和搜索的使用时间更新都依赖原读取流程。
+    """
+    rows = []
+    for scope in scopes:
+        rows.extend(read(scope=scope, limit=limit, **filters))
+    return merge(rows, (), limit=limit)
 
 
 def select_turn_records(q: MemoryTurnQuery, deps: MemoryServiceQueriesDependencies) -> None:
@@ -64,19 +81,14 @@ def _select_turn_summary(q: MemoryTurnQuery, deps: MemoryServiceQueriesDependenc
         date_window is None
         or not deps.precise_day_request(q.decision.query or q.user_message)
     ):
-        evidence_rows = []
-        for memory_scope in q.history_scopes:
-            evidence_rows.extend(
-                deps.store().search(
-                    query=q.decision.query or q.user_message,
-                    scope=memory_scope,
-                    limit=deps.policy().retrieval_limit,
-                    now=q.now,
-                    topic_batch_id=q.topic_batch_id,
-                    sender_id=q.sender_id,
-                )
-            )
-        q.records = deps.merge_by_source(evidence_rows, (), limit=deps.policy().retrieval_limit)
+        q.records = _read_scopes(
+            q.history_scopes, deps.store().search,
+            limit=deps.policy().retrieval_limit, merge=deps.merge_by_source,
+            query=q.decision.query or q.user_message,
+            now=q.now,
+            topic_batch_id=q.topic_batch_id,
+            sender_id=q.sender_id,
+        )
         q.fallback = "summary_to_evidence"
 
 
@@ -146,62 +158,47 @@ def _collect_dated_timeline(
     end_at: int,
     deps: MemoryServiceQueriesDependencies,
 ) -> None:
-    summary_rows: list[Any] = []
-    for memory_scope in q.history_scopes:
-        summary_rows.extend(
-            deps.store().timeline(
-                scope=memory_scope,
-                limit=deps.policy().retrieval_limit,
-                now=q.now,
-                layers=("summary", "legacy_summary", "daily_summary"),
-                include_facts=False,
-                start_at=start_at,
-                end_at=end_at,
-            )
-        )
-    q.records = deps.merge_by_source(summary_rows, (), limit=deps.policy().retrieval_limit)
+    q.records = _read_scopes(
+        q.history_scopes, deps.store().timeline,
+        limit=deps.policy().retrieval_limit, merge=deps.merge_by_source,
+        now=q.now,
+        layers=("summary", "legacy_summary", "daily_summary"),
+        include_facts=False,
+        start_at=start_at,
+        end_at=end_at,
+    )
     if not q.records:
-        evidence_rows: list[Any] = []
-        for memory_scope in q.history_scopes:
-            evidence_rows.extend(
-                deps.store().timeline(
-                    scope=memory_scope,
-                    limit=deps.policy().retrieval_limit,
-                    now=q.now,
-                    layers=(
-                        "observation",
-                        "episodic",
-                        "legacy_raw",
-                        "legacy_semantic",
-                        "legacy_lesson",
-                        "legacy_state",
-                    ),
-                    include_facts=False,
-                    start_at=start_at,
-                    end_at=end_at,
-                )
-            )
-        q.records = deps.merge_by_source(evidence_rows, (), limit=deps.policy().retrieval_limit)
+        q.records = _read_scopes(
+            q.history_scopes, deps.store().timeline,
+            limit=deps.policy().retrieval_limit, merge=deps.merge_by_source,
+            now=q.now,
+            layers=(
+                "observation",
+                "episodic",
+                "legacy_raw",
+                "legacy_semantic",
+                "legacy_lesson",
+                "legacy_state",
+            ),
+            include_facts=False,
+            start_at=start_at,
+            end_at=end_at,
+        )
 
 
 def _select_undated_turn_summary(
     q: MemoryTurnQuery,
     deps: MemoryServiceQueriesDependencies,
 ) -> None:
-    summary_rows: list[Any] = []
-    for memory_scope in q.history_scopes:
-        summary_rows.extend(
-            deps.store().search(
-                query=f"{q.decision.query or q.user_message} {q.decision.time_range}".strip(),
-                scope=memory_scope,
-                limit=deps.policy().retrieval_limit,
-                now=q.now,
-                layers={"summary", "legacy_summary", "daily_summary"},
-                topic_batch_id=q.topic_batch_id,
-                sender_id=q.sender_id,
-            )
-        )
-    q.records = deps.merge_by_source(summary_rows, (), limit=deps.policy().retrieval_limit)
+    q.records = _read_scopes(
+        q.history_scopes, deps.store().search,
+        limit=deps.policy().retrieval_limit, merge=deps.merge_by_source,
+        query=f"{q.decision.query or q.user_message} {q.decision.time_range}".strip(),
+        now=q.now,
+        layers={"summary", "legacy_summary", "daily_summary"},
+        topic_batch_id=q.topic_batch_id,
+        sender_id=q.sender_id,
+    )
 
 
 def _select_turn_retrieval(q: MemoryTurnQuery, deps: MemoryServiceQueriesDependencies) -> None:
@@ -212,19 +209,14 @@ def _select_turn_retrieval(q: MemoryTurnQuery, deps: MemoryServiceQueriesDepende
             scopes=q.history_scopes, now=q.now, limit=deps.policy().retrieval_limit,
             topic_batch_id=q.topic_batch_id, sender_id=q.sender_id)
         return
-    evidence_rows: list[Any] = []
-    for memory_scope in q.history_scopes:
-        evidence_rows.extend(
-            deps.store().search(
-                query=q.decision.query or q.user_message,
-                scope=memory_scope,
-                limit=deps.policy().retrieval_limit,
-                now=q.now,
-                topic_batch_id=q.topic_batch_id,
-                sender_id=q.sender_id,
-            )
-        )
-    q.records = deps.merge_by_source(evidence_rows, (), limit=deps.policy().retrieval_limit)
+    q.records = _read_scopes(
+        q.history_scopes, deps.store().search,
+        limit=deps.policy().retrieval_limit, merge=deps.merge_by_source,
+        query=q.decision.query or q.user_message,
+        now=q.now,
+        topic_batch_id=q.topic_batch_id,
+        sender_id=q.sender_id,
+    )
 
 
 def select_inspection_records(
@@ -268,62 +260,42 @@ def _select_inspection_summary(
     date_window = deps.request_date_window(q.clean_query, now=q.now)
     if date_window is not None:
         start_at, end_at = date_window
-        summary_rows: list[Any] = []
-        for memory_scope in q.history_scopes:
-            summary_rows.extend(
-                deps.store().timeline(
-                    scope=memory_scope,
-                    limit=q.wanted,
-                    now=q.now,
-                    layers=("summary", "legacy_summary", "daily_summary"),
-                    include_facts=False,
-                    start_at=start_at,
-                    end_at=end_at,
-                )
-            )
-        q.records = deps.merge_by_source(summary_rows, (), limit=q.wanted)
+        q.records = _read_scopes(
+            q.history_scopes, deps.store().timeline,
+            limit=q.wanted, merge=deps.merge_by_source,
+            now=q.now,
+            layers=("summary", "legacy_summary", "daily_summary"),
+            include_facts=False,
+            start_at=start_at,
+            end_at=end_at,
+        )
         if not q.records:
-            evidence_rows: list[Any] = []
-            for memory_scope in q.history_scopes:
-                evidence_rows.extend(
-                    deps.store().timeline(
-                        scope=memory_scope,
-                        limit=q.wanted,
-                        now=q.now,
-                        layers=("observation", "episodic"),
-                        include_facts=False,
-                        start_at=start_at,
-                        end_at=end_at,
-                    )
-                )
-            q.records = deps.merge_by_source(evidence_rows, (), limit=q.wanted)
+            q.records = _read_scopes(
+                q.history_scopes, deps.store().timeline,
+                limit=q.wanted, merge=deps.merge_by_source,
+                now=q.now,
+                layers=("observation", "episodic"),
+                include_facts=False,
+                start_at=start_at,
+                end_at=end_at,
+            )
         q.fallback = "date_timeline" if q.records else "date_timeline_empty"
     else:
-        summary_rows = []
-        for memory_scope in q.history_scopes:
-            summary_rows.extend(
-                deps.store().search(
-                    query=q.clean_query,
-                    scope=memory_scope,
-                    limit=q.wanted,
-                    now=q.now,
-                    layers={"summary", "legacy_summary", "daily_summary"},
-                )
-            )
-        q.records = deps.merge_by_source(summary_rows, (), limit=q.wanted)
+        q.records = _read_scopes(
+            q.history_scopes, deps.store().search,
+            limit=q.wanted, merge=deps.merge_by_source,
+            query=q.clean_query,
+            now=q.now,
+            layers={"summary", "legacy_summary", "daily_summary"},
+        )
     if not q.records and (date_window is None or not deps.precise_day_request(q.clean_query)):
-        timeline_rows: list[Any] = []
-        for memory_scope in q.history_scopes:
-            timeline_rows.extend(
-                deps.store().timeline(
-                    scope=memory_scope,
-                    limit=q.wanted,
-                    now=q.now,
-                    layers=("summary", "observation", "episodic"),
-                    include_facts=False,
-                )
-            )
-        q.records = deps.merge_by_source(timeline_rows, (), limit=q.wanted)
+        q.records = _read_scopes(
+            q.history_scopes, deps.store().timeline,
+            limit=q.wanted, merge=deps.merge_by_source,
+            now=q.now,
+            layers=("summary", "observation", "episodic"),
+            include_facts=False,
+        )
         q.fallback = "summary_to_timeline"
 
 
@@ -345,16 +317,11 @@ def _select_inspection_retrieval(
         if not q.records:
             q.fallback = "retrieve_empty"
         return
-    evidence_rows: list[Any] = []
-    for memory_scope in q.history_scopes:
-        evidence_rows.extend(
-            deps.store().search(
-                query=q.clean_query,
-                scope=memory_scope,
-                limit=q.wanted,
-                now=q.now,
-            )
-        )
-    q.records = deps.merge_by_source(evidence_rows, (), limit=q.wanted)
+    q.records = _read_scopes(
+        q.history_scopes, deps.store().search,
+        limit=q.wanted, merge=deps.merge_by_source,
+        query=q.clean_query,
+        now=q.now,
+    )
     if not q.records:
         q.fallback = "retrieve_empty"

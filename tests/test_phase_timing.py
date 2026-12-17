@@ -1,6 +1,7 @@
 """阶段观测的口径、并发、持久化和真实请求边界；使用合成数据，不访问模型。"""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import sqlite3
 import threading
 from types import SimpleNamespace
 
@@ -9,6 +10,7 @@ import pytest
 from shinku.phase_timing import bind_observer, phase_scope, summarize_phases
 from shinku.llm.request_ledger import bind_provider_calls, observed_completion
 from shinku.qq.trace import TurnTraceStore
+from shinku.angelos import usage_view
 from shinku.angelos.usage_view import UsageView
 
 
@@ -126,14 +128,46 @@ def test_phase_store_dedup_restart_and_terminal_survives_capacity(tmp_path):
     for i in range(511):
         view.observe_phase(dict(start, span_id=str(i)))
     view.observe_phase(dict(start, span_id='over-limit'))
-    assert not view.phase_healthy
+    assert view.phase_sample(['task'], None)[1]
     view.observe_phase(dict(start, status='completed', duration_ms=12))
     view.observe_phase(start)
     fresh = UsageView(path)
     rows = fresh.read_phases(['task'])
     assert len(rows) == 512
     assert next(r for r in rows if r['span_id'] == 'one')['duration_ms'] == 12
-    assert fresh.read_phases(['other']) == []
+    assert fresh.phase_sample(['task'], None)[1]
+    assert fresh.phase_sample(['other'], None) == ([], False)
+
+
+def test_full_legacy_phase_db_rotates_and_keeps_new_tasks_measurable(tmp_path, monkeypatch):
+    monkeypatch.setattr(usage_view, 'PHASE_CAPACITY', 4)
+    monkeypatch.setattr(usage_view, 'PHASE_PRUNE_BATCH', 2)
+    path = tmp_path / 'usage.sqlite3'
+    def span(binding, key, status='completed'):
+        return dict(binding=binding, span_id=key, parent_id='', phase='tool', status=status,
+                    duration_ms=None if status == 'started' else 12)
+
+    with sqlite3.connect(path) as db:
+        db.execute('CREATE TABLE phase_timings (binding TEXT,span_id TEXT,status TEXT,payload TEXT,'
+                   'PRIMARY KEY(binding,span_id))')
+        for owner, status in [('active', 'started'), ('old', 'completed'), ('old', 'completed'), ('old', 'completed')]:
+            key = str(db.total_changes)
+            db.execute('INSERT INTO phase_timings VALUES (?,?,?,?)', (owner, key, status, json.dumps(span(owner, key, status))))
+    view = UsageView(path)
+    assert view.phase_sample(['unrecorded_legacy'], 0)[1]
+    view.observe_phase(span('fresh', 'new', 'started'))
+    view.observe_phase(span('fresh', 'new'))
+    view.observe_phase(span('fresh', 'new', 'started'))
+    view.observe_phase(span('active', '0'))
+    view.db.close()
+    fresh = UsageView(path)
+    # 重启后仍能区分旧版漏记、发生淘汰的绑定和完整的新轮次。
+    later = usage_view.time.time() + 1
+    assert fresh.phase_sample(['unrecorded_legacy'], 0)[1]
+    assert fresh.phase_sample(['old'], later)[1]
+    assert fresh.phase_sample(['active'], later) == ([span('active', '0')], False)
+    assert fresh.phase_sample(['fresh'], later) == ([span('fresh', 'new')], False)
+    assert fresh.db.execute('SELECT count(*) FROM phase_timings').fetchone()[0] == 3
 
 
 def test_observation_storage_failure_never_changes_result_or_replays():

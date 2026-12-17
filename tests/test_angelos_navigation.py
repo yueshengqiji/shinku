@@ -4,7 +4,7 @@ import subprocess
 
 
 def test_navigation_no_duplicate_or_draft_loss(tmp_path):
-    app=Path(__file__).resolve().parents[1]/'frontend/angelos/app.js'
+    app=Path(__file__).resolve().parents[1]/'frontend/angelos/sessions.js'
     script=r'''
 const fs=require('fs'),vm=require('vm'),assert=require('assert');
 let source=fs.readFileSync(process.argv[2],'utf8');
@@ -19,6 +19,17 @@ function renderSidebar(){rendered++}function closeSidebar(){}function saveDraft(
 function readLocal(){return null}function upsert(c){conversations.push(c)}
 async function api(path,body){calls.push({path,body});return await new Promise(r=>resolveCreate=r)}
 async function selectConversation(id){selection++;current=conversations.find(c=>c.id===id);activeWorkspaceId=current.workspaceId}
+const state={
+ get sending(){return sending},set sending(value){sending=value},
+ get creatingConversation(){return creatingConversation},set creatingConversation(value){creatingConversation=value},
+ get selection(){return selection},set selection(value){selection=value},
+ get activeWorkspaceId(){return activeWorkspaceId},set activeWorkspaceId(value){activeWorkspaceId=value},
+ get workspaces(){return workspaces},set workspaces(value){workspaces=value},
+ get conversations(){return conversations},set conversations(value){conversations=value},
+ get current(){return current},set current(value){current=value}
+};
+// 分页后是否为空由完整摘要决定；此夹具仍保留旧完整 turns 的兼容输入。
+const store={turnCount:()=>current.summary?.turnCount??current.turns.length};
 `+source,context);
 (async()=>{
  await vm.runInContext('newConversation()',context);assert.equal(vm.runInContext('calls.length',context),0);

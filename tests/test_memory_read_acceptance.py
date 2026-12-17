@@ -1,5 +1,6 @@
 """Model-selected memory must transfer its evidence obligation after a real read."""
 import json
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -26,6 +27,7 @@ class Chat:
                  dispatch_from_offered_schema=False):
         self.review=review; self.mode=mode; self.read=read; self.answer=answer
         self.model_retrieval=model_retrieval
+        self.recorded_time={"start":"", "end":""}
         self.dispatch_from_offered_schema=dispatch_from_offered_schema
         self.calls=[]; self.main_calls=0; self.payload=None
 
@@ -34,6 +36,8 @@ class Chat:
 
     def call_chat_json(self, **kw):
         self.calls.append(kw)
+        if kw.get("prompt_cache_key") == "memory-read-check:v1":
+            return {"action": "answer"}
         if str(kw.get("prompt_cache_key", "")).endswith(":dialogue-review:v5"):
             # 普通直复的来源审核与历史读取账本是不同职责；本夹具只核对宿主协议。
             payload=json.loads(kw["user_prompt"])
@@ -55,7 +59,7 @@ class Chat:
         if self.main_calls==1 and self.read:
             arguments={"query":"写长篇 安静 背景音乐", "mode":self.mode, "limit":4}
             if self.model_retrieval:
-                arguments["recorded_time"]={"start":"", "end":""}
+                arguments["recorded_time"]=self.recorded_time
             offered=(kw.get("native_tools") or [])
             if (self.dispatch_from_offered_schema and offered
                     and offered[0]["function"]["name"] == "__shinku_tool_dispatch__"):
@@ -74,9 +78,11 @@ class NoExecution:
 @pytest.fixture
 def bridge_factory(tmp_path):
     resources=[]
-    def build(entry, review, *, strategy="model", mode="retrieve", read=True, answer=ANSWER, read_capabilities=None):
+    def build(entry, review, *, strategy="model", mode="retrieve", read=True, answer=ANSWER,
+              read_capabilities=None, master_user_ids=()):
         root=tmp_path/str(len(resources));root.mkdir()
-        policy=MemoryPolicy(event_ttl_seconds=0, projection=ProjectionPolicy(enabled=True,retrieval_strategy=strategy))
+        policy=MemoryPolicy(event_ttl_seconds=0, master_user_ids=master_user_ids,
+                            projection=ProjectionPolicy(enabled=True,retrieval_strategy=strategy))
         memory=MemoryService(store=MemoryStore(root/"memory.sqlite3"),router=MemoryRouter(),policy=policy,clock=lambda:NOW)
         put(memory.store,"prior",SOURCE,age=40*86400)
         chat=Chat(review, mode=mode, read=read, answer=answer, model_retrieval=strategy=="model")
@@ -105,10 +111,66 @@ def test_memory_reply_uses_read_and_single_generation_without_review(bridge_fact
     bridge,chat,_,coordinator=bridge_factory(entry,"must_not_be_called",mode=mode)
     reply=bridge(turn(QUERY,mid="current"))
     assert reply.agent_status=="completed" and reply.final_text==ANSWER
-    assert len(chat.calls)==2 and chat.payload is None
+    assert len(chat.calls)==3 and chat.payload is None
     assert not reply.sent and not reply.background_task_id
     assert coordinator is None or not coordinator.list()
     assert all("history-evidence" not in call.get("prompt_cache_key","") for call in chat.calls)
+
+
+@pytest.mark.parametrize("kind,conversation", [("desktop", "desktop:session"), ("private", "owner")])
+@pytest.mark.parametrize("mode", ["recent", "summary"])
+def test_afternoon_dialogue_reaches_answer_on_first_read(bridge_factory, kind, conversation, mode):
+    day = datetime.fromtimestamp(NOW).date()
+    midnight = datetime.combine(day, datetime.min.time())
+    def stamp(hour, minute=0):
+        return int((midnight + timedelta(hours=hour, minutes=minute)).timestamp())
+
+    original_line = "借来的纸质地图放在蓝色资料夹里。"
+    assistant_line = "好，明天可以用它核对路线。"
+    bridge, chat, memory, coordinator = bridge_factory(
+        "task", "must_not_be_called", mode=mode, answer=original_line, master_user_ids=("owner",))
+    if mode == "summary":
+        chat.recorded_time = {"start": f"{day}T12:00", "end": f"{day}T18:00"}
+    for mid, hour, minute, body, origin, channel in (
+        ("morning", 11, 59, "上午在看图书目录。", "owner", "private"),
+        ("afternoon", 12, 0, original_line, "owner", "private"),
+        ("group", 17, 40, "群聊在讨论下月活动。", "reading-room", "group"),
+        ("evening", 18, 0, "晚上讨论预约时间。", "owner", "private"),
+    ):
+        memory.clock = lambda hour=hour, minute=minute: stamp(hour, minute)
+        memory.record_turn(conversation_id=origin, conversation_type=channel,
+            message_id=mid, text=body, metadata={"sender_id": "owner", "self_id": "bot",
+                "message_id": mid, "shinku_involved": channel == "group"})
+    assert memory.store.event_by_source_id(
+        source_id="owner:turn:reading-room:group", scope="private:master") is not None
+    memory.clock = lambda: stamp(12, 1)
+    memory.record_turn(conversation_id="owner", conversation_type="private", message_id="afternoon:assistant",
+        text=assistant_line, role="assistant", metadata={"sender_id": "bot", "self_id": "bot",
+            "requester_id": "owner", "message_id": "afternoon", "delivery_status": "sent",
+            "delivery_message_ids": ["fixture-receipt"], "delivery_content_complete": True})
+    memory.clock = lambda: stamp(22)
+    original_inspect = memory.inspect
+    inspections = []
+
+    def inspect(**kwargs):
+        result = original_inspect(**kwargs)
+        inspections.append(result)
+        return result
+
+    memory.inspect = inspect
+    reply = bridge(turn("你还记得今天下午我们聊了什么吗？", mid="afternoon-recall",
+                        kind=kind, conversation=conversation))
+
+    assert len(inspections) == 1
+    inspection = inspections[0]
+    assert inspection["coverage"]["requested_time_window"] == [stamp(12), stamp(18)]
+    expected_source = "user_dialogue_period" if mode == "recent" else "explicit_recorded_time"
+    assert inspection["coverage"]["time_filter_source"] == expected_source
+    assert {row["text"] for row in inspection["records"]} == {original_line, assistant_line}
+    prompt = json.dumps(chat.calls[1], ensure_ascii=False)
+    assert original_line in prompt and assistant_line in prompt
+    assert reply.final_text == original_line and reply.agent_status == "completed"
+    assert chat.main_calls == 2 and not coordinator.list()
 
 
 @pytest.mark.parametrize("entry", ["legacy","task"])
@@ -131,7 +193,7 @@ def test_forgotten_tool_source_is_rejected_without_rewrite(bridge_factory,entry)
     chat.call_chat_json=generate
     result=bridge(turn(QUERY,mid="current"))
     assert result.agent_status=="failed" and ANSWER not in result.final_text
-    assert len(chat.calls)==2 and chat.payload is None
+    assert len(chat.calls)==3 and chat.payload is None
 
 
 @pytest.mark.parametrize("entry", ["legacy","task"])
@@ -139,7 +201,7 @@ def test_history_read_cannot_authorize_fake_file_write(bridge_factory,entry):
     bridge,chat,_,_=bridge_factory(entry,"must_not_be_called",answer="我已经删除了文件 /tmp/synthetic.txt。")
     result=bridge(turn(QUERY,mid="current"))
     assert result.agent_status=="failed" and "已经删除" not in result.final_text
-    assert len(chat.calls)==2
+    assert len(chat.calls)==3
 
 
 def test_model_arguments_cannot_opt_out_of_host_evidence_policy(bridge_factory):
@@ -216,4 +278,18 @@ def test_actual_read_and_recorded_time_receipt_follow_the_offered_route(bridge_f
     assert observed[0]["coverage"]["time_filter_source"] == "explicit_recorded_time"
     assert observed[0]["coverage"]["requested_time_window"] == [None, None]
     assert any(row["text"] == SOURCE for row in observed[0]["records"])
-    assert len(chat.calls) == 2
+    assert len(chat.calls) == 3
+
+
+def test_discussing_an_old_journal_can_read_memory_without_writing(bridge_factory, tmp_path):
+    from shinku.tools.shinku_journal import ShinkuJournalTool
+
+    bridge, chat, _, _ = bridge_factory("task", "unused", master_user_ids=("owner",))
+    journal_dir = tmp_path / "journal"
+    bridge.tool_host.registry.register(ShinkuJournalTool(journal_dir=str(journal_dir)))
+    reply = bridge(turn("上次那篇日记里，我提过写长篇文章的时候听不听歌吗？", mid="journal-recall"))
+    offered = {spec["function"]["name"] for spec in chat.calls[0]["native_tools"]}
+    assert {"tool_shinku_journal", "memory_search"} <= offered
+    assert len(chat.calls) == 3 and SOURCE in chat.calls[1]["user_prompt"]
+    assert reply.agent_status == "completed" and reply.final_text == ANSWER
+    assert not list(journal_dir.glob("*.md"))

@@ -18,6 +18,41 @@ import threading
 from shinku.agent_runtime.evaluation import provider_usage
 
 _binding = ContextVar('shinku_provider_request_ledger', default=None)
+_call_kind = ContextVar('shinku_provider_call_kind', default='other')
+_request_guard = ContextVar('shinku_provider_request_guard', default=None)
+
+
+def provider_request_guard():
+    """受信宿主可向表达线程续接本回合的请求门；不携带执行权限。"""
+    return _request_guard.get()
+
+
+@contextmanager
+def bind_provider_request_guard(guard):
+    """只增加限制，解除任务预算不会解除它；未绑定的正常调用保持原行为。"""
+    previous = _request_guard.get()
+    if previous is not None and guard is not None and previous != guard:
+        def combined():
+            previous()
+            guard()
+        value = combined
+    else:
+        value = guard or previous
+    token = _request_guard.set(value)
+    try:
+        yield
+    finally:
+        _request_guard.reset(token)
+
+
+@contextmanager
+def bind_provider_call_kind(kind):
+    """宿主标注调用用途；仅固定类别，不携带提示词或改变调用、预算权限。"""
+    token = _call_kind.set(kind if kind in {'main', 'review'} else 'other')
+    try:
+        yield
+    finally:
+        _call_kind.reset(token)
 
 
 def provider_call_context():
@@ -86,6 +121,11 @@ def bind_provider_calls(binding, sink):
 
 
 def observed_completion(create, payload):
+    # 必须在观测回调的吞错边界之前执行，预算拒绝不能被当成“仅日志失败”。
+    if guard := _request_guard.get():
+        guard()
+    from .response_protocol import note_dispatched_images
+    note_dispatched_images(payload)
     bound = _binding.get()
     if bound is None:
         return create(**payload)
@@ -95,6 +135,7 @@ def observed_completion(create, payload):
     started = time.monotonic()
     extra = payload.get('extra_body') or {}
     row = {'binding': binding, 'request_id': uuid.uuid4().hex, 'status': 'started',
+           'call_kind': _call_kind.get(),
            'requested_model': str(payload.get('model') or '')[:256], 'reported_model': None,
            'reasoning_effort': payload.get('reasoning_effort') or extra.get('reasoning_effort'),
            'started_at': time.time(), 'elapsed_seconds': None, 'usage': provider_usage({}),

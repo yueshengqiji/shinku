@@ -10,9 +10,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-import re
 import hashlib
 import json
+from functools import partial
 import threading
 import time
 from typing import Any, Protocol, TYPE_CHECKING
@@ -24,7 +24,7 @@ from .napcat import NapCatVisualInput
 from .visual_selection import VisualResolution
 from .visual_continuity import (
     VISUAL_QUESTION_WINDOW_SECONDS, VISUAL_REACTION_WINDOW_SECONDS,
-    is_short_visual_question, is_short_visual_reaction,
+    has_explicit_visual_reference, is_short_visual_question, is_short_visual_reaction,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查，避免 host ↔ turns 循环导入
@@ -32,14 +32,6 @@ if TYPE_CHECKING:  # pragma: no cover - 仅供类型检查，避免 host ↔ tur
     from .group_participation import GroupContinuation
 
 __all__ = ["QQTurn", "TurnDispatcher", "TurnDispatchReceipt", "NapCatTurnDispatcher"]
-
-
-_VISUAL_FOLLOWUP_RE = re.compile(
-    r"(?:(?:这|那|上一|前一|刚才(?:的)?)(?:一)?(?:张|幅)?(?:图片|照片|截图|图(?!书|谋|灵|案|鉴)|画面)"
-    r"|(?:图片|照片|截图|画面|图)(?:里|中|上|内)"
-    r"|(?:看|看看|看清|描述)(?:一下)?[，,\s]*(?:这|那)(?:是|个是|里面|里边))",
-    re.IGNORECASE,
-)
 
 
 @dataclass
@@ -104,9 +96,26 @@ class QQTurn:
     ambient_reply_reviewed: bool = field(default=False, repr=False, compare=False)
     # 仅宿主实际读取产生的来源/版本，随本轮送达写入既有消息metadata；不包含正文。
     file_input_sources: tuple[dict[str, Any], ...] = field(default=(), repr=False, compare=False)
+    attention_reason: str = ""
+    # 回执只由受信宿主接线；模型和入站正文不能安装回调或重置评估预算。
+    evaluation_observer: Callable[..., str] | None = field(default=None, repr=False, compare=False)
+    # 只有桌面入口在验证上传内容后设置；不接收本机路径，也不写入 QQ 来源索引。
+    desktop_files: tuple = field(default=(), repr=False, compare=False)
+
+    # 仅按当前会话和主消息之前的入站序号回读。撤回或移出窗口后不能再委托该原话。
+    delegation_topics: Callable[[], dict[str, str]] | None = field(default=None, repr=False, compare=False)
+
+    # 只有协商过的本机终端提供目录；空元组代表支持创建第一个会话。
+    terminal_branches: tuple | None = field(default=None, repr=False, compare=False)
+    # 仅由本机终端请求入口设置；网页桌宠同样有 local_delivery，但不拥有系统提醒。
+    local_terminal_request: bool = field(default=False, repr=False, compare=False)
+    # 只由本机 HTTP 宿主绑定；目录、图片与读取器不进入会话快照。
+    terminal_image_history: Any = field(default=None, repr=False, compare=False)
 
     def suppression_reason(self, phase: str) -> str:
-        """Only ambient group replies may expire or yield to a newer turn."""
+        """交付前重新核实已取回的图片和自主群聊游标。"""
+        if self.terminal_image_history is not None:
+            return self.terminal_image_history.guard(phase)
         if (self.attention_mode != "autonomous" or self.conversation_type not in {"group", "guild"}
                 or self.autonomous_guard is None):
             return ""
@@ -208,6 +217,7 @@ class NapCatTurnDispatcher:
         if not callable(flush_batch):
             raise TypeError("flush_batch must be callable")
         self.handler = handler
+        self._evaluation_observer = None
         self.flush_batch = flush_batch
         limits = RuntimeLimits.from_environment()
         configured = limits.qq_batch_window_seconds if window_seconds is None else window_seconds
@@ -345,6 +355,10 @@ class NapCatTurnDispatcher:
                 history.append({"message_id": message_id, "sender_id": str(getattr(message, "sender_id", "") or ""),
                     "text": str(getattr(message, "text_without_at_mentions", getattr(message, "text", "")) or "")[:600],
                     "has_image": bool(direct_inputs)})
+                raw_text = str(getattr(message, "text", "") or "")
+                if (history[-1]["sender_id"] and len(raw_text) <= 1200 and raw_text.strip()
+                        and not getattr(message, "has_media", False)):
+                    history[-1]["topic_text"] = raw_text
                 history[-1]["sequence"] = self._ingress_sequence
                 del history[:-8]
                 while len(self._visual_history) > 256:
@@ -557,6 +571,12 @@ class NapCatTurnDispatcher:
                     self._turn_revisions.pop(key, None)
                     self._explicit_turn_revisions.pop(key, None)
 
+    def _delegation_topics(self, key, before):
+        """从现有可撤回的八条窗口取完整短文本，保留原编号，不以截断正文授权。"""
+        with self._lock:
+            return {row["message_id"]: row["topic_text"] for row in self._visual_history.get(key, ())
+                    if row["sequence"] < before and row.get("topic_text")}
+
     def _build_turn_locked(self, batch: AttentionBatch, *, now: float) -> QQTurn:
         message_ids = tuple(str(getattr(item, "message_id", "") or "").strip() for item in batch.messages)
         direct_visuals = tuple(
@@ -600,13 +620,25 @@ class NapCatTurnDispatcher:
             messages=tuple(batch.messages),
             visual_inputs=tuple(visuals),
             visual_candidates=candidates,
-            visual_history=tuple(row for row in self._visual_history.get(self._conversation_key(primary), ())
+            delegation_topics=partial(self._delegation_topics, self._conversation_key(primary),
+                self._message_sequences.get((*self._conversation_key(primary), str(primary.message_id)), -1)),
+            visual_history=tuple({k: v for k, v in row.items() if k != "topic_text"}
+                for row in self._visual_history.get(self._conversation_key(primary), ())
                 if row["sequence"] <= self._message_sequences.get((*self._conversation_key(primary),
                     str(getattr(primary, "message_id", ""))), -1)) if candidates else (),
             visual_resolver=resolver,
             attention_mode=attention_mode,
             attention_signals=tuple(dict.fromkeys(signal for decision in batch.decisions for signal in decision.signals)),
+            attention_reason=(batch.decisions[batch.primary_index].reason
+                if 0 <= batch.primary_index < len(batch.decisions) else ""),
+            evaluation_observer=(lambda phase, **details: self._evaluation_observer(
+                str(batch.conversation_id), phase, at=self._now(), **details))
+                if callable(self._evaluation_observer) else None,
         )
+
+    def set_evaluation_observer(self, observer: Callable[..., str]) -> None:
+        """由 NapCatHost 装配；开始回执会复核已排队候选是否仍可消耗额度。"""
+        self._evaluation_observer = observer
 
     def set_visual_loader(self, loader: Callable[..., Any]) -> None:
         self._visual_loader = loader
@@ -683,9 +715,11 @@ class NapCatTurnDispatcher:
                 entries.append((key, ctx))
             if sum(len(ctx.inputs) for _, ctx in entries) > 5:
                 return VisualResolution(error="visual_read_budget")
-        prepared, reads = [], 0
+        prepared, reads, cached_images = [], 0, 0
         for key, ctx in entries:
             inputs = ctx.inputs
+            if all(item.ready for item in inputs):
+                cached_images += len(inputs)
             if not all(item.ready for item in inputs):
                 if self._visual_loader is None or ctx.message is None:
                     return VisualResolution(error="visual_source_unavailable", reads=reads)
@@ -722,12 +756,12 @@ class NapCatTurnDispatcher:
                 ctx.cached_at = self._now()
                 ctx.content_hashes = tuple(self._image_hash(item) for item in inputs)
             return VisualResolution(tuple((ctx.source_message_id, tuple(replace(item, reference_kind="inherited")
-                for item in inputs)) for _, ctx, inputs in prepared), reads=reads)
+                for item in inputs)) for _, ctx, inputs in prepared), reads=reads, cached_images=cached_images)
 
     @staticmethod
     def _is_visual_followup(text: str, context: _VisualContext, *, now: float) -> bool:
         """Compatibility name for a ranking hint, never a semantic gate."""
-        return bool(_VISUAL_FOLLOWUP_RE.search(text)) or (
+        return has_explicit_visual_reference(text) or (
             0 <= now - context.created_at <= VISUAL_REACTION_WINDOW_SECONDS
             and is_short_visual_reaction(text)
         ) or (

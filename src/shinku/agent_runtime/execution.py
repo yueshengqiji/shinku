@@ -13,7 +13,7 @@ from shinku.agent.loop import AgentRunResult
 from shinku.hosts.tool_host import ToolHost
 from shinku.tools.execution import ExecutionPolicy
 
-from .context import EXECUTION_SYSTEM_PROMPT, build_execution_prompt
+from .context import build_execution_prompt
 from .contracts import AgentBoundaryError
 
 
@@ -98,6 +98,10 @@ class _MeteredRuntime:
         return self.runtime.native_message_scope()
 
     @property
+    def receipt_capacity(self):
+        return self.runtime.receipt_capacity
+
+    @property
     def context_budget_advisory(self):
         # 可选宿主能力穿过计量包装；底层没有时仍表现为AttributeError，不能伪造支持。
         return self.runtime.context_budget_advisory
@@ -109,6 +113,10 @@ class _MeteredRuntime:
     @property
     def register_work_context(self):
         return self.runtime.register_work_context
+
+    @property
+    def retain_tool_context(self):
+        return self.runtime.retain_tool_context
 
     def call_chat_json(self, **kwargs):
         budget = current_task_budget()
@@ -143,6 +151,7 @@ class AgentExecutor:
         if health.native_tools_supported is None and not self.profile.allow_unknown_capability:
             return AgentRunResult("blocked", 0, reason="execution_capability_unknown")
         # 只接收宿主运行时的模型容量，调用者不能借请求字段扩大输入或权限。
+        context.pop('_agent_execution_path', None)
         context.pop('agent_context_window_tokens', None)
         context['agent_context_compaction_supported'] = getattr(runtime, 'compaction_supported', False) is True
         context_window = getattr(runtime, 'context_window_tokens', None)
@@ -181,7 +190,7 @@ class AgentExecutor:
                 query.validate(context.get("agent_task_state", {}), grant, context)
                 host = query.tool_host(host)
                 allowed &= set(host.registry.names())
-            from .conversation import conversation_turn, CONVERSATION_GUIDANCE
+            from .conversation import conversation_turn
             turn = conversation_turn(context)
             direct = turn is not None and turn.reply_delivery
             from .capability_answer import capability_task, capability_host, capability_first_decision
@@ -238,30 +247,20 @@ class AgentExecutor:
                 stages = StageController(context, self.profile.stage_policy, metered,
                     profile_id=self.profile.profile_id, temperature=self.profile.temperature,
                     interrupt=interrupt, save=observe)
+            from .execution_prompts import execution_prompt, execution_system_prompt
             def prompt(state):
-                if turn is not None:
-                    turn.attach(state, host.registry.view())
-                parts = build_execution_prompt(state, native_rules=self.profile.native_tool_history)
-                if turn is not None:
-                    from shinku.qq.task_contracts import task_effect_catalog
-                    from types import SimpleNamespace
-                    import json
-                    if not direct:
-                        catalog = task_effect_catalog(deps=SimpleNamespace(registry_handlers=host.registry.view))
-                        parts = replace(parts, user_prompt=parts.user_prompt + '\n[Registered effect catalog]\n' + json.dumps(catalog))
+                parts = execution_prompt(state, turn=turn, handlers=host.registry.view, allowed=allowed,
+                    native_rules=self.profile.native_tool_history, direct=direct)
                 return stages.prepare(state, parts) if stages is not None else parts
-            system_prompt = EXECUTION_SYSTEM_PROMPT
-            if turn is not None:
-                from shinku.qq.task_contracts import task_guidance
-                from shinku.angelos.input_routing import INITIATIVE_GUIDANCE
-                from .work_planning import PLAN_GUIDANCE
-                if direct:
-                    from .reply_delivery import GUIDANCE
-                    system_prompt = system_prompt.replace('host permissions and completion contract.', 'host permissions.')
-                    system_prompt += '\n' + GUIDANCE + '\n' + INITIATIVE_GUIDANCE + '\n' + turn.work_plan.build_prompt_instruction()
-                else:
-                    system_prompt += '\n' + CONVERSATION_GUIDANCE + '\n' + INITIATIVE_GUIDANCE + '\n' + task_guidance() + '\n' + PLAN_GUIDANCE
-            loop = host.build_loop(runtime=metered,
+            selected = {}
+            system_prompt = execution_system_prompt(turn, direct=direct, selected=selected)
+            from .execution_path import select_execution_path
+            select_execution_path(self.profile, context, **selected)
+            transform = None
+            if direct and context.get('angelos_investigation_guidance') is True:
+                from shinku.agent.investigation import reason_specs
+                transform = lambda specs: reason_specs(specs, host.registry.view())
+            loop = host.build_loop(runtime=metered, tool_specs_transform=transform,
                 system_prompt=system_prompt,
                 allowed_tool_names=allowed or {"__independent_agent_no_tools__"},
                 build_user_prompt=prompt,
@@ -276,7 +275,7 @@ class AgentExecutor:
                 loop.completion_gate = turn.gate(loop.completion_gate)
                 if checkpoint is not None:
                     checkpoint.state.context = context
-                    turn.attach(checkpoint.state, host.registry.view())
+                    turn.attach(checkpoint.state, host.registry.view(), allowed)
             if stages is not None:
                 stages.gate = loop.completion_gate
             if query is not None and checkpoint is None:

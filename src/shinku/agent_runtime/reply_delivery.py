@@ -14,18 +14,11 @@ from shinku.agent.task_state import TaskContractError
 
 POLICY = 'agent_reply_delivery'
 GUIDANCE = (
-    '【直接执行与答复】依据原始用户目标、确认约束和当前宿主授权主动工作。'
-    '简单问题直接回答；复杂任务按需使用update_work_plan，不需要先声明验收契约。'
-    '计划、task_contract及步骤done只是可调整的模型导航，不能授予权限或证明成功。'
-    '使用已取得的工具结果和资料形成实际答复，不为引用格式、字数或辅助计划反复重写、扩读。'
-    '事实、推断与建议区分清楚；准确保留失败、未完成项和不确定性。'
-    '只有真实工具回执支持时才能声称已经修改、执行、测试或送达；注册能力不等于业务可用。'
-    '失败的命令不能称为测试通过，生成文件不能称为已发送；需要用户操作时说明具体步骤。'
-    '自身能力可用read_self_state，旧任务与日志按需读取read_task_records/read_service_logs。'
-    '工具参数仍必须符合协议，路径范围、审批、预算、取消与幂等均由宿主严格执行。'
-    '直接交付用户需要的正文；当前工作已完成可用completed，确有缺项用partial，实际失败用failed。'
-    'task_outcome是你的结果报告，未做独立语义验收本身不是失败，不必据此反复重做任务。'
+    '【交付】简单问题直接回答，复杂任务按需记录计划。依据本轮真实回执交付结果、必要依据和剩余缺口；'
+    '计划与步骤done只是导航。只有相应回执支持时才报告修改、测试或送达，命令退出零不能替代测试结果。'
+    'completed/partial/failed表达本轮实际交付状态；宿主另列执行与送达事实，未做独立语义审查不要求重做任务。'
 )
+
 
 
 def delivery_turn(context):
@@ -64,8 +57,11 @@ def save_advisory(turn, proposal):
 
 def prepare_state(state):
     """包括恢复切片：停用在线答案账本；原件仍由工具/材料/原生历史保存。"""
-    if delivery_turn(state.context) is None:
+    turn = delivery_turn(state.context)
+    if turn is None:
         return
+    if turn.tool_discovery is not None:
+        turn.tool_discovery.restore(state)
     for ledger in (state.research, state.local_answer, state.history_answer):
         ledger.enabled = False
     # 旧分析探索上限不应在新版恢复后继续强迫收尾；工具防循环/总预算不重置。
@@ -84,11 +80,22 @@ class ReplyDeliveryGate:
 
     def evaluate(self, state, text, *, outcome=''):
         turn = self.turn
-        turn.current(state.context)
+        task, _ = turn.current(state.context)
         if not isinstance(text, str) or not text.strip():
             return CompletionVerdict(False, reason='empty_reply')
+        family = getattr(turn.service, 'subagents', None)
+        if family is not None:
+            gap = family.delivery_gap(turn.scope, task, state.tool_calls)
+            if gap:
+                return CompletionVerdict(False, reason=gap)
+        # 原回执仍用于恢复和追溯；本次答复的执行证据只接收本次尝试的绑定。
+        identity = {key: task[key] for key in ('task_id', 'requester', 'session')}
+        identity['attempt'] = turn.attempt
+        calls = [call for call in state.tool_calls
+                 if isinstance(binding := call.get('execution_binding'), Mapping)
+                 and all(binding.get(key) == value for key, value in identity.items())]
         rows = []
-        for call in state.tool_calls[-128:]:
+        for call in calls[-128:]:
             _, grant = turn.current(state.context)
             name = call.get('name', '')
             handler = turn.handlers.get(name)
@@ -132,8 +139,17 @@ class ReplyDeliveryGate:
                         row['receipt_valid'], row['reason'] = True, 'process_receipt_authenticated'
             rows.append(row)
         turn.current(state.context)  # 核验期间撤权也不能继续交付为当前结果。
-        return CompletionVerdict(True, status=outcome or 'completed', reason='reply_delivered',
+        status = outcome or 'completed'
+        closeout_layer = {}
+        if turn.scope.session.startswith('angelos:'):
+            from shinku.angelos.task_closeout import verification
+            registered = verification(turn, task, state.context)
+            if registered is not None:
+                closeout_layer.update(registered)
+                if status == 'completed' and any(value != 'passed' for group in registered.values() for value in group.values()):
+                    status = 'partial'
+        return CompletionVerdict(True, status=status, reason='reply_delivered',
             evidence=tuple(rows), layers={'policy': POLICY, 'reply_delivery': 'delivered',
                 'goal_completion': 'not_verified', 'answer_evidence': 'not_reviewed',
                 'execution_results': 'per_tool_receipts', 'model_reported_outcome': outcome or 'completed',
-                'omitted_receipts': max(0, len(state.tool_calls) - 128)})
+                'omitted_receipts': max(0, len(calls) - 128), **closeout_layer})

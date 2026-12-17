@@ -11,6 +11,13 @@ from typing import Any
 
 _FIELDS = frozenset({"url", "wait_ms", "selector", "find_text", "offset", "max_chars", "query", "limit", "site", "provider"})
 _LABELS = {
+    "source_http_error": "来源返回 HTTP 错误，没有取得可核实正文",
+    # 适配器已给出明确停止原因，不能降为原因未知，也不能据此推断某个供方断网。
+    "chat_read_timeout": "只读工具超过宿主等待时限，晚到结果不会作为本轮来源",
+    "chat_read_call_limit": "本轮只读工具调用额度已用完，没有继续执行",
+    "chat_read_result_oversized": "只读工具回执超过大小限制，未作为有效来源交付",
+    "chat_read_arguments_rejected": "只读参数或来源范围未通过宿主校验，没有执行",
+    "chat_read_scope_required": "缺少可信请求范围，没有执行只读工具",
     "tool_arguments_malformed": "工具调用参数无法解析，未执行补造的空参数调用",
     "bad_args": "参数校验未通过，工具没有执行；未提供更具体的参数失败原因",
     "source_url_missing": "缺少来源 URL（url），网页读取没有执行",
@@ -109,6 +116,11 @@ def _search_attempt_feedback(value: Any) -> tuple[str, list[dict[str, Any]]]:
                 or not isinstance(outcome, str) or outcome not in {*_SEARCH_OUTCOMES, "blocked"}):
             continue
         safe = {"provider": provider, "outcome": outcome}
+        # 仅保留筛选计数，方便区分无结果与相关性/域名拒绝；不记录被拒卡片或查询正文。
+        for key in ("scope_discarded_count", "relevance_discarded_count"):
+            count = attempt.get(key)
+            if type(count) is int and 0 <= count <= 1000:
+                safe[key] = count
         status = attempt.get("status")
         label = _SEARCH_PROVIDERS[provider]
         if type(status) is int and 100 <= status <= 599:
@@ -175,6 +187,23 @@ def tool_failure(call: Any, envelope: Any, handler: Any) -> dict[str, Any]:
 def argument_fields(call: Any) -> list[str]:
     """Known field names only; even unknown keys may contain secrets."""
     return sorted(set(call.arguments) & _FIELDS) if isinstance(call.arguments, Mapping) else []
+
+
+def trace_failure(value: Any) -> dict[str, Any]:
+    """磁盘诊断只投影已知枚举和计数；不持久化生成说明、异常原文或查询内容。"""
+    if not isinstance(value, Mapping) or not isinstance(value.get("code"), str) or value["code"] not in _LABELS:
+        return {}
+    result = {"code": value["code"]}
+    for key, allowed in (("field", _FIELDS), ("phase", _PHASES), ("exception_type", _EXCEPTIONS)):
+        if isinstance(value.get(key), str) and value[key] in allowed:
+            result[key] = value[key]
+    status = value.get("http_status")
+    if type(status) is int and 400 <= status <= 599:
+        result["http_status"] = status
+    _, attempts = _search_attempt_feedback(value.get("provider_attempts"))
+    if attempts:
+        result["provider_attempts"] = attempts
+    return result
 
 
 def rejected_followup(decision: Any, *, safe_names: set[str], registered_names: set[str]) -> dict[str, Any]:

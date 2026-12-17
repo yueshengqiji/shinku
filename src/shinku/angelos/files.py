@@ -23,6 +23,10 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def manual_version_key(wid, root, path):
+    return 'user-edit:' + digest(os.fsencode(str(root)) + b'\0' + wid.encode() + b'\0' + path.encode())
+
+
 def text(data):
     if len(data) > LIMIT or b'\0' in data:
         raise ValueError('file_binary_or_oversized')
@@ -205,10 +209,11 @@ class WorkspaceFiles:
                 'original': (text(raw) if raw is not None and baseline['mode'] == 'unavailable' else original or ''),
                 'comparisonAvailable': baseline['mode'] != 'unavailable', 'exists': raw is not None,
                 'version': digest(raw) if raw is not None else None,
-                'editable': raw is not None and self.can_edit()}
+                'editable': raw is not None and self.can_edit(wid)}
 
-    def can_edit(self):
-        return self.permissions is not None and self.permissions.level in {'waw', 'aleph'}
+    def can_edit(self, wid):
+        return (self.permissions is not None and self.permissions.level in {'waw', 'aleph'}
+                and self.store.read('workspace', wid).get('access', 'inherit') != 'read_only')
 
     def save(self, wid, relative, content, version):
         if not isinstance(content, str) or not isinstance(version, str):
@@ -216,7 +221,7 @@ class WorkspaceFiles:
         data = content.encode('utf-8')
         text(data)
         with self.lock:
-            if not self.can_edit():
+            if not self.can_edit(wid):
                 raise PermissionError('file_edit_not_permitted')
             root = self.root(wid)
             with self.parent(root, relative) as (fd, name):
@@ -238,12 +243,16 @@ class WorkspaceFiles:
                         stream.flush()
                         os.fchmod(stream.fileno(), stat.S_IMODE(metadata.st_mode) & 0o777)
                         os.fsync(stream.fileno())
-                    fresh, info = self.read_at(fd, name)
-                    if digest(fresh) != version or (info.st_ino, info.st_dev) != (metadata.st_ino, metadata.st_dev):
-                        raise ValueError('file_version_conflict')
-                    if not self.can_edit():
-                        raise PermissionError('file_edit_not_permitted')
-                    os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
+                    with self.store.transaction() as db:
+                        # 先取得写锁，避免等锁期间文件变化；索引与真实替换一起成功时才提交。
+                        self.store.put(db, 'manual_file_version', {
+                            'id': manual_version_key(wid, root, relative), 'version': digest(data)})
+                        fresh, info = self.read_at(fd, name)
+                        if digest(fresh) != version or (info.st_ino, info.st_dev) != (metadata.st_ino, metadata.st_dev):
+                            raise ValueError('file_version_conflict')
+                        if not self.can_edit(wid):
+                            raise PermissionError('file_edit_not_permitted')
+                        os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
                 finally:
                     try:
                         os.unlink(temporary, dir_fd=fd)

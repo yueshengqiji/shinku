@@ -15,6 +15,7 @@ from contextvars import ContextVar
 import hashlib
 import math
 import threading
+import time
 from typing import Any, Iterator, Sequence
 
 
@@ -35,7 +36,7 @@ def _number(value: Any) -> float | None:
 class RetrievalTrace:
     """有界事件账本；watch 只帮助观察指定候选，不触发任何额外来源读取。"""
 
-    def __init__(self, *, event_limit: int, record_limit: int, watch: Sequence[tuple[str, str]]):
+    def __init__(self, *, event_limit: int, record_limit: int, watch: Sequence[tuple[str, str]], counts_only: bool = False):
         if (type(event_limit) is not int or not 1 <= event_limit <= 256
                 or type(record_limit) is not int or not 1 <= record_limit <= 128):
             raise ValueError("invalid_retrieval_trace_budget")
@@ -46,17 +47,33 @@ class RetrievalTrace:
         ):
             raise ValueError("invalid_retrieval_trace_watch")
         self.event_limit, self.record_limit = event_limit, record_limit
+        self.counts_only = counts_only
         self.watch = tuple(dict.fromkeys(watch))
         self.owner = _owner()
         self.events: list[dict[str, Any]] = []
         self.dropped_events = 0
         self.closed = False
+        self.pending_workers = 0
+        self._lock = threading.RLock()
 
     def add(self, stage: str, records: Sequence[Any], details: dict[str, Any]) -> None:
+        with self._lock:
+            self._add(stage, records, details)
+
+    def _add(self, stage: str, records: Sequence[Any], details: dict[str, Any]) -> None:
         if self.closed or _owner() != self.owner:
             return
         if len(self.events) >= self.event_limit:
             self.dropped_events += 1
+            return
+        if self.counts_only:
+            # 日常追踪只计数，不遍历或保存候选身份；详细来源采样仍需显式诊断。
+            from .diagnostics import clean_retrieval
+            safe = clean_retrieval({"events": [{**details, "stage": stage, "count": len(records),
+                                                "observed_ns": time.monotonic_ns()}],
+                                    "complete": True})
+            self.events.extend(safe["events"])
+            self.dropped_events += safe["dropped_events"]
             return
         # 只保留固定调用点给出的标量。正文与查询不允许通过 details 混入。
         allowed = {"scope", "limit", "mode", "reason", "query_hash", "query_chars",
@@ -67,6 +84,12 @@ class RetrievalTrace:
                   if key in allowed and isinstance(value, (str, int, float, bool))
                   and (not isinstance(value, str) or len(value) <= 240)
                   and (not isinstance(value, float) or math.isfinite(value))}
+        if stage == "projection.source_reads":
+            # 显式详细诊断也共用落盘白名单；仅保留固定原因计数，不泛化嵌套字段。
+            from .diagnostics import clean_retrieval
+            safe = clean_retrieval({"events": [{**details, "stage": stage}], "complete": True})
+            values["reason_counts"] = safe["events"][0]["reason_counts"]
+            self.dropped_events += safe["dropped_events"]
         rows = []
         seen = set()
         # 扫描现有候选确认 watch 是否存在；不再查库，也不把采样遗漏当未召回。
@@ -99,9 +122,11 @@ class RetrievalTrace:
     def snapshot(self) -> dict[str, Any]:
         """返回独立 JSON 数据，调用方修改快照不会污染后续观察。"""
         import copy
-        return {"version": "retrieval-trace-v1", "events": copy.deepcopy(self.events),
-                "dropped_events": self.dropped_events, "complete": self.dropped_events == 0,
-                "event_limit": self.event_limit, "record_limit": self.record_limit}
+        with self._lock:
+            return {"version": "retrieval-trace-v1", "events": copy.deepcopy(self.events),
+                    "dropped_events": self.dropped_events, "pending_workers": self.pending_workers,
+                    "complete": self.dropped_events == 0 and self.pending_workers == 0,
+                    "event_limit": self.event_limit, "record_limit": self.record_limit}
 
 
 _current: ContextVar[RetrievalTrace | None] = ContextVar("shinku_retrieval_trace", default=None)
@@ -125,15 +150,43 @@ def query(stage: str, text: str, **details: Any) -> None:
                 query_chars=len(text), **details)
 
 
+def bind_retrieval_worker(operation):
+    """宿主显式转交单次只读线程；仅合并计数，超时后关闭的父片段不再接纳。
+
+    copy_context 不能自动继承读取观测权限。调用方在启动指定工作线程前绑定，
+    并在本包装返回后才置完成信号；无需修改业务上下文或工具返回值。
+    """
+    parent = _current.get()
+    if not enabled() or parent is None or not parent.counts_only:
+        return operation
+    with parent._lock:
+        parent.pending_workers += 1
+
+    def run():
+        with capture_retrieval(event_limit=parent.event_limit, counts_only=True) as child:
+            try:
+                return operation()
+            finally:
+                snap = child.snapshot()
+                with parent._lock:
+                    if not parent.closed:
+                        remaining = max(0, parent.event_limit - len(parent.events))
+                        parent.events.extend(snap["events"][:remaining])
+                        parent.dropped_events += snap["dropped_events"] + max(0, len(snap["events"]) - remaining)
+                        parent.pending_workers += snap["pending_workers"] - 1
+    return run
+
+
 @contextmanager
 def capture_retrieval(*, event_limit: int = 64, record_limit: int = 32,
-                      watch: Sequence[tuple[str, str]] = ()) -> Iterator[RetrievalTrace]:
+                      watch: Sequence[tuple[str, str]] = (), counts_only: bool = False) -> Iterator[RetrievalTrace]:
     """显式隔离一次诊断；异常时也恢复父上下文，不吞掉业务异常。"""
-    trace = RetrievalTrace(event_limit=event_limit, record_limit=record_limit, watch=watch)
+    trace = RetrievalTrace(event_limit=event_limit, record_limit=record_limit, watch=watch, counts_only=counts_only)
     token = _current.set(trace)
     try:
         yield trace
     finally:
-        trace.closed = True
-        trace.owner = (0, None)
+        with trace._lock:
+            trace.closed = True
+            trace.owner = (0, None)
         _current.reset(token)

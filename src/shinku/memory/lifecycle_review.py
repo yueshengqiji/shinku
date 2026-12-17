@@ -79,7 +79,7 @@ class LifecycleReviewQueue:
         return kind != "remention" or not re.search(r'[?？"“”]', text)
 
     def enqueue(self, *, scope, actor, evidence_id, kind, occurred, user_text, records, final_text=""):
-        if not self.policy.enabled or not self.policy.semantic_review_enabled or self._stop.is_set():
+        if not self.policy.review_enabled or self._stop.is_set():
             return False
         if not actor or not evidence_id or not self.safe_turn(user_text, kind) or sensitive(final_text):
             return False
@@ -217,7 +217,7 @@ class LifecycleReviewQueue:
             self._jobs.task_done()
 
     def start(self):
-        if not self.policy.semantic_review_enabled or not self.policy.enabled or self.reviewer is None:
+        if not self.policy.review_enabled or self.reviewer is None:
             return
         if self._worker and self._worker.is_alive():
             return

@@ -10,9 +10,13 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import json
 import logging
+import re
 import hashlib
+import sqlite3
+import unicodedata
 from pathlib import Path
 import time
 import uuid
@@ -24,6 +28,11 @@ from starlette.background import BackgroundTask
 
 from ..qq.message import IncomingMessage, MessageSegment
 from ..character import SHINKU_CHARACTER
+from ..expression_state import (
+    CharacterExpressionStateMachine,
+    ExpressionPresentation,
+    resolve_legacy_live2d_state,
+)
 from ..qq.turns import QQTurn
 
 logger = logging.getLogger(__name__)
@@ -57,6 +66,38 @@ def _guard(request: Request) -> JSONResponse | None:
     if host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
         return JSONResponse({"ok": False, "reason": "local_request_required"}, status_code=403)
     return None
+
+
+def _desktop_conversation(owner: str, locator: str) -> str:
+    return "desktop:" + hashlib.sha256((owner + "\0" + locator).encode("utf-8")).hexdigest()[:32]
+
+
+def _terminal_only(request):
+    return (request.url.hostname in {"127.0.0.1", "::1", "localhost"}
+            and "origin" not in request.headers and "sec-fetch-site" not in request.headers)
+
+
+def _message_id(conversation, request_id):
+    return "desktop_" + hashlib.sha256((conversation + "\0" + request_id).encode()).hexdigest()
+
+
+def _claim_terminal(data_root, message_id):
+    """以主键原子占位，即使重复 POST 或服务重启也不重复驱动模型。不保存消息或附件。"""
+    root = Path(data_root)
+    root.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(root / "terminal_requests.sqlite3", timeout=3)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS requests (message TEXT PRIMARY KEY) WITHOUT ROWID")
+        return db.execute("INSERT OR IGNORE INTO requests VALUES (?)", (message_id,)).rowcount == 1
+
+
+async def _terminal_body(request):
+    from ..desktop_attachments import MAX_BODY
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > MAX_BODY:
+            raise ValueError("消息和附件超出总大小限制")
+        raw.extend(chunk)
+    return json.loads(raw)
 
 
 def _load_character_data() -> dict[str, Any]:
@@ -119,38 +160,33 @@ def _detect_live2d_model() -> dict[str, Any]:
 
 
 def _resolve_live2d_state(text: str) -> dict[str, str]:
-    """根据回复内容推断 Live2D 情绪表情（expression）与动作提示（motion）。"""
-    normalized = str(text or "").lower()
-
-    if any(k in normalized for k in ("早八", "困", "睡", "累", "歇着")):
-        return {"expression": "sleepy", "motion": "Tired"}
-    if any(k in normalized for k in ("幸福", "喜欢", "真好", "温暖", "抱")):
-        return {"expression": "happy", "motion": "Joy"}
-    if any(k in normalized for k in ("笑", "哈哈", "噗", "有趣")):
-        return {"expression": "smile", "motion": "Smile"}
-    if any(k in normalized for k in ("做梦", "恶心", "离我远点", "闭嘴", "少贫嘴")):
-        return {"expression": "annoyed", "motion": "Displeased"}
-    if any(k in normalized for k in ("笨蛋", "别扭", "想得美", "不行就是不行")):
-        return {"expression": "shy", "motion": "Pout"}
-    if any(k in normalized for k in ("没办法", "耸肩", "摊手", "老实待着")):
-        return {"expression": "helpless", "motion": "Shrug"}
-    if any(k in normalized for k in ("？", "吗", "为什么", "怎么", "思考", "看看")):
-        return {"expression": "thinking", "motion": "Thinking"}
-    if any(k in normalized for k in ("无聊", "装傻", "糊弄")):
-        return {"expression": "blank", "motion": "Idle"}
-
-    return {"expression": "neutral", "motion": "Talk"}
+    """兼容旧调用方的无状态关键词表情推断入口；在线路由改由三层表情状态机驱动。"""
+    return resolve_legacy_live2d_state(text)
 
 
 def build_pet_router(
     settings: Any = None,
     *,
     assembly: Any = None,
+    expression_state: CharacterExpressionStateMachine | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/pet")
-    character = getattr(getattr(assembly, "bridge", None), "character", SHINKU_CHARACTER)
+    # 宿主侧按会话持有的连续情绪状态机：隔离在当前路由实例内，避免跨测试或跨实例串态。
+    expression_machine = expression_state or CharacterExpressionStateMachine()
+    router.expression_state = expression_machine  # type: ignore[attr-defined]
+    initial_bridge = getattr(assembly, "bridge", None)
+    character = getattr(initial_bridge, "character", SHINKU_CHARACTER)
+    terminal_image_store = None
+    memory = getattr(initial_bridge, "memory_service", None)
+    if (character.character_id == SHINKU_CHARACTER.character_id and settings is not None
+            and callable(getattr(getattr(memory, "store", None), "on_forget", None))):
+        from ..terminal_images import TerminalImageStore
+        # 先绑定遗忘通知；刚重启还没收到第一条终端消息时也能删除旧附件。
+        terminal_image_store = TerminalImageStore(settings.data_root, memory)
     # 桌面聊天仍复用本实例桥接；没有配置角色资产时不读默认真红的私用文件。
     explicit = not character.legacy_audience
+    workbench_enabled = (character.character_id == SHINKU_CHARACTER.character_id
+                         and getattr(getattr(assembly, "bridge", None), "tool_decision_mode", "") == "task")
 
     @router.options("/{rest_of_path:path}")
     def options_handler(rest_of_path: str) -> Response:
@@ -192,6 +228,8 @@ def build_pet_router(
                 "ok": True,
                 "status": "online",
                 "agent_ready": bridge is not None,
+                "terminal_turn_protocol": 1,
+                "terminal_workbench_protocol": int(workbench_enabled),
                 "character": {
                     "name": char_data.get("identity", {}).get("name", "真红"),
                     "relationship": char_data.get("identity", {}).get("relationship", ""),
@@ -231,25 +269,110 @@ def build_pet_router(
             headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=3600"},
         )
 
+    @router.get("/workbench-scope")
+    def terminal_scope(request: Request, session: str):
+        owners = tuple(getattr(getattr(assembly, "bridge", None), "master_user_ids", ()))
+        if (not workbench_enabled or _guard(request) is not None or not _terminal_only(request)
+                or len(owners) != 1 or not 0 < len(session) <= 128):
+            return JSONResponse({"ok": False}, status_code=403)
+        return JSONResponse({"ok": True, "scope": _desktop_conversation(owners[0], "terminal:" + session)},
+                            headers={"Cache-Control": "no-store"})
+
+    @router.get("/history")
+    def terminal_history(request: Request, session: str, before: int | None = None) -> JSONResponse:
+        from ..memory.terminal_history import history_page
+        headers = {"Cache-Control": "no-store"}
+        denied = _guard(request)
+        if denied is not None:
+            return denied
+        # 只接受本机终端请求；不允许网页来源或非本机 Host 读取私聊原文。
+        if not _terminal_only(request):
+            return JSONResponse({"ok": False, "reason": "terminal_only"}, status_code=403, headers=headers)
+        if (not session.strip() or len(session) > 128 or any(unicodedata.category(c) == "Cc" for c in session)
+                or before is not None and not 0 < before < 2**63):
+            return JSONResponse({"ok": False, "reason": "invalid_history_page"}, status_code=400, headers=headers)
+        bridge = getattr(assembly, "bridge", None)
+        owners = tuple(getattr(bridge, "master_user_ids", ()))
+        memory = getattr(bridge, "memory_service", None)
+        if len(owners) != 1 or memory is None:
+            return JSONResponse({"ok": False, "reason": "history_unavailable"}, status_code=503, headers=headers)
+        owner = owners[0]
+        try:
+            page = history_page(memory, _desktop_conversation(owner, "terminal:" + session.strip()), owner, before)
+        except (sqlite3.Error, ValueError, OSError):
+            return JSONResponse({"ok": False, "reason": "history_unavailable"}, status_code=503, headers=headers)
+        return JSONResponse({"ok": True, **page}, headers=headers)
+
+    @router.get("/turn/{request_id}/progress")
+    def terminal_progress(request: Request, request_id: str, session: str) -> JSONResponse:
+        headers = {"Cache-Control": "no-store"}
+        if _guard(request) is not None or not _terminal_only(request):
+            return JSONResponse({"ok": False}, status_code=403, headers=headers)
+        bridge = getattr(assembly, "bridge", None)
+        owners = tuple(getattr(bridge, "master_user_ids", ()))
+        if len(owners) != 1 or not re.fullmatch("[0-9a-f]{32}", request_id) or not 0 < len(session) <= 128:
+            return JSONResponse({"ok": False}, status_code=400, headers=headers)
+        scope = _desktop_conversation(owners[0], "terminal:" + session)
+        label = bridge.trace_store.desktop_progress(scope, _message_id(scope, request_id))
+        return JSONResponse({"ok": True, "label": label}, headers=headers)
+
+    @router.post("/turn")
     @router.post("/chat")
     async def pet_chat(request: Request) -> JSONResponse:
         denied = _guard(request)
         if denied is not None:
             return denied
 
+        terminal = request.url.path.endswith("/turn")
+        if terminal and not _terminal_only(request):
+            return JSONResponse({"ok": False, "reason": "terminal_only"}, status_code=403)
         try:
-            body = await request.json()
+            body = await _terminal_body(request) if terminal else await request.json()
+            if not isinstance(body, dict):
+                raise ValueError
         except Exception:
             return JSONResponse({"ok": False, "reason": "invalid_json_body"}, status_code=400)
 
         text = str(body.get("text", "")).strip()
         conversation_id = str(body.get("conversation_id", "desktop_pet")).strip() or "desktop_pet"
 
+        branch_catalogue = None
+        attachments = ()
+        if terminal:
+            from ..desktop_attachments import decode_attachments
+            request_id = request.headers.get("X-Shinku-Turn", "")
+            session = conversation_id.removeprefix("terminal:")
+            if (not re.fullmatch("[0-9a-f]{32}", request_id) or session == conversation_id
+                    or not 1 <= len(session) <= 128 or any(unicodedata.category(c) == "Cc" for c in session)
+                    or not isinstance(body.get("text", ""), str) or len(text) > 12000):
+                return JSONResponse({"ok": False, "reason": "invalid_terminal_turn"}, status_code=400)
+            if workbench_enabled and "workbench" in body and not body.get("attachments"):
+                from ..terminal_branch_protocol import catalogue
+                try:
+                    branch_catalogue = tuple(catalogue(body["workbench"]))
+                except ValueError:
+                    return JSONResponse({"ok": False, "reason": "invalid_branch_catalogue"}, status_code=400)
+            try:
+                attachments = await asyncio.to_thread(decode_attachments, body.get("attachments", []))
+            except ValueError as exc:
+                return JSONResponse({"ok": False, "reason": "invalid_attachment", "detail": str(exc)}, status_code=400)
+            if attachments and not text:
+                text = "请看看附件：" + "、".join(item.name for item in attachments)
         if not text:
             return JSONResponse({"ok": False, "reason": "empty_text"}, status_code=400)
 
         bridge = getattr(assembly, "bridge", None)
         if bridge is None:
+            not_ready_presentation = ExpressionPresentation(
+                mood="flat",
+                expression="blank",
+                intensity=0.25,
+                motion="Idle",
+                ttl_ms=0,
+                source="host_event",
+                valence=-0.08,
+                arousal=0.12,
+            )
             return JSONResponse(
                 {
                     "ok": False,
@@ -258,6 +381,7 @@ def build_pet_router(
                     "expression": "blank",
                     "motion": "Idle",
                     "emotion": "normal",
+                    "presentation": not_ready_presentation.as_dict(),
                 },
                 headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
             )
@@ -267,14 +391,29 @@ def build_pet_router(
             return JSONResponse({"ok": False, "reason": "desktop_owner_identity_ambiguous"}, status_code=409)
         master_id = owners[0]
         # 客户端只能选择桌面会话定位符，不能命名 QQ 私聊、群聊或其他主人的范围。
-        conversation_id = "desktop:" + hashlib.sha256(
-            (master_id + "\0" + conversation_id).encode("utf-8")).hexdigest()[:32]
+        conversation_id = _desktop_conversation(master_id, conversation_id)
         bot_ids = tuple(getattr(bridge, "bot_ids", ()))
         self_id = bot_ids[0] if len(bot_ids) == 1 else "shinku:desktop"
         from ..qq.local_delivery import DesktopReplyDelivery
         local_delivery = DesktopReplyDelivery(bridge, requester=master_id)
 
-        turn_id = "desktop_" + uuid.uuid4().hex
+        if branch_catalogue is not None and body.get("workbench_scope") != conversation_id:
+            return JSONResponse({"ok": False, "reason": "terminal_scope_changed"}, status_code=409)
+        turn_id = _message_id(conversation_id, request_id) if terminal else "desktop_" + uuid.uuid4().hex
+        if terminal:
+            try:
+                claimed = await asyncio.to_thread(_claim_terminal, settings.data_root, turn_id)
+            except (OSError, sqlite3.Error):
+                return JSONResponse({"ok": False, "reason": "terminal_store_unavailable"}, status_code=503)
+            if not claimed:
+                return JSONResponse({"ok": False, "reason": "terminal_duplicate"}, status_code=409)
+        from ..qq.napcat import NapCatVisualInput
+        history = None
+        if terminal and terminal_image_store is not None and terminal_image_store.memory is getattr(bridge, "memory_service", None):
+            history = terminal_image_store.bind(conversation_id, master_id, turn_id,
+                owner_valid=lambda: tuple(bridge.master_user_ids) == (master_id,))
+        images = tuple(NapCatVisualInput("terminal", item.name, item.content, turn_id, master_id)
+                       for item in attachments if item.dimensions)
         incoming_message = IncomingMessage(
             message_id=turn_id,
             sender_id=master_id,
@@ -291,41 +430,86 @@ def build_pet_router(
             message_ids=(turn_id,),
             combined_text=text,
             messages=(incoming_message,),
+            visual_inputs=((turn_id, images),) if images else (),
+            desktop_files=tuple(item for item in attachments if not item.dimensions),
             local_delivery=local_delivery.prepare,
+            terminal_branches=branch_catalogue,
+            local_terminal_request=terminal,
+            terminal_image_history=history,
         )
 
+        # 请求进入桥接前写入瞬时 thinking 事件，不污染长期情绪底色。
+        expression_machine.record_host_event(conversation_id, "thinking")
         try:
             reply = await asyncio.to_thread(bridge.handle_turn, turn)
+            if getattr(reply, "background_task_id", "") and reply.delivery_status == "queued":
+                # queued 只是接单。等同一个工作线程交接最终稿，响应写出后才产生送达回执。
+                while True:
+                    if await request.is_disconnected():
+                        local_delivery.fail()
+                        return JSONResponse({"ok": False, "reason": "client_disconnected"}, status_code=499)
+                    state = bridge.task_coordinator.get(reply.background_task_id)
+                    if not state or (not state["worker_active"] and state["status"] != "queued"):
+                        reply = local_delivery.pending_reply()
+                        if reply is None:
+                            return JSONResponse({"ok": False, "reason": "worker_finished_without_reply",
+                                                 "worker_status": (state or {}).get("status")}, status_code=503)
+                        break
+                    await asyncio.sleep(.2)
+        except asyncio.CancelledError:
+            local_delivery.fail()
+            raise
         except Exception as exc:
+            local_delivery.fail()
             logger.exception("Desktop pet turn failed: %s", exc)
+            error_presentation = expression_machine.record_host_event(conversation_id, "bridge_error")
             return JSONResponse(
                 {
                     "ok": False,
                     "reason": f"bridge_error:{type(exc).__name__}",
                     "reply": "……刚才有点走神了，你再说一遍？",
-                    "expression": "thinking",
-                    "motion": "Thinking",
+                    "expression": error_presentation.expression,
+                    "motion": error_presentation.motion,
                     "emotion": "confused",
+                    "presentation": error_presentation.as_dict(),
                 },
                 status_code=500,
                 headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
             )
 
+        if history and history.selected and (reason := await asyncio.to_thread(history.guard)):
+            local_delivery.fail()
+            return JSONResponse({"ok": False, "reason": reason, "reply": "先前选中的图片已不可用，请重新附上需要的图片。"},
+                                status_code=409)
         final_text = str(getattr(reply, "final_text", "") or "").strip()
+        agent_status = str(getattr(reply, "agent_status", "completed") or "completed")
+        reply_reason = str(getattr(reply, "reason", "") or "")
         if not final_text:
-            final_text = "……" if getattr(reply, "agent_status", "") == "completed" else "……刚才这句没接上。"
+            final_text = "……" if agent_status == "completed" else "……刚才这句没接上。"
 
-        state = _resolve_live2d_state(final_text)
+        # 三层表情映射：宿主状态事件 > 模型透传 emotion > 文本兜底，经连续状态机输出统一表现指令。
+        presentation = expression_machine.record_turn(
+            conversation_id,
+            text=final_text,
+            model_emotion=str(getattr(reply, "emotion", "") or ""),
+            agent_status=agent_status,
+            reason=reply_reason,
+        )
 
         return _DesktopChatResponse(
             {
                 "ok": True,
                 "reply": final_text,
-                "agent_status": getattr(reply, "agent_status", "completed"),
-                "expression": state["expression"],
-                "motion": state["motion"],
-                "emotion": state["expression"],
+                "agent_status": agent_status,
+                **({"reason": reply_reason} if terminal and re.fullmatch(
+                    r"[A-Za-z0-9_.:-]{1,100}", reply_reason) else {}),
+                "expression": presentation.expression,
+                "motion": presentation.motion,
+                "emotion": presentation.expression,
+                "presentation": presentation.as_dict(),
                 "trace_id": turn_id,
+                **({"terminal_action": reply.terminal_action, "request_id": request_id}
+                   if branch_catalogue is not None and getattr(reply, "terminal_action", None) else {}),
             },
             headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
             background=BackgroundTask(local_delivery.confirm, final_text),

@@ -254,16 +254,17 @@ def test_no_candidates_chat_keeps_one_model_call_and_no_task(pipeline):
     assert not candidate_payload(p.calls[0]) and not p.bridge.task_store.candidates(requester="owner", session="group:g")
 
 
-def test_same_generic_question_after_confirmed_topic_switch_has_no_selected_image(pipeline):
+def test_generic_question_after_intervening_text_uses_chat_and_retains_the_image(pipeline):
     p = pipeline
     p.send("image", "图片话题", image=True)
     p.send("topic", "先换到晚饭的话题", sender="owner")
-    p.script.append(("none", True))
     p.send("question", "这是什么", directed=True)
-    payload = candidate_payload(p.calls[0])
-    assert any("晚饭" in row["text"] for row in payload["recent_messages"])
-    assert not p.calls[0].get("user_images") and len(p.sent) == 1 and len(p.calls) == 2
-    assert not p.dispatcher._visual_context[("group", "g", "image")].followup_open
+    assert not candidate_payload(p.calls[0]) and not p.calls[0].get("user_images")
+    assert len(p.sent) == len(p.calls) == 1
+    assert p.dispatcher._visual_context[("group", "g", "image")].followup_open
+    p.send("quoted", "这是什么", directed=True, reply="image")
+    assert p.calls[-1]["user_images"][0]["source_message_id"] == "image"
+    assert len(p.sent) == 2 and len(p.calls) == 3
 
 
 def test_same_generic_question_without_source_preserves_the_gap(pipeline):

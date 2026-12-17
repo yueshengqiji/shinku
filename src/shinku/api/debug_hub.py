@@ -192,11 +192,11 @@ def build_debug_hub_router(
         )
 
     @router.get("/debug/hub/traces", response_model=None)
-    def debug_hub_traces(request: Request, limit: int = 30) -> JSONResponse:
+    def debug_hub_traces(request: Request, limit: int = 30, trace_id: str = "") -> JSONResponse:
         if not _local_only(request):
             return _forbidden()
         return JSONResponse(
-            {"ok": True, "traces": _trace_snapshot(assembly, limit=limit)},
+            {"ok": True, "traces": _trace_snapshot(assembly, limit=limit, trace_id=trace_id)},
             headers={"Cache-Control": "no-store", "X-Shinku-Debug-Mode": "control"},
         )
 

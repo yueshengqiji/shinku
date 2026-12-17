@@ -18,6 +18,7 @@ from shinku.hosts.tool_host import ToolHost
 from shinku.tools.registry import ToolRegistry
 from shinku.tools.workspace import tool_result
 from .contracts import AgentBoundaryError
+from .execution_modes import ExecutionMode, ExecutionModeError, saved_execution_mode
 
 
 CONVERSATION_GUIDANCE = (
@@ -58,17 +59,30 @@ def conversation_turn(context):
 
 class ConversationTurn:
     """Service创建的进程内会话凭据；模型字典不能创建或恢复它。"""
-    def __init__(self, service, scope, task_id, attempt, grant):
+    def __init__(self, service, scope, task_id, attempt, grant, *, mode=None, mode_pending=False, runtime=None):
         self.service, self.scope, self.task_id, self.attempt, self.grant = service, scope, task_id, attempt, grant
-        self.reply_delivery = getattr(service, 'conversation_reply_delivery', False) is True
+        # Service在派发前选定的会话执行器；内部工具不能再回读可变化的全局默认运行时。
+        self.execution_runtime = runtime
+        if mode is not None and not isinstance(mode, ExecutionMode):
+            raise AgentBoundaryError('host_execution_mode_required')
+        # mode=None 仅保留纯提示构造夹具的严格默认；不能成为执行凭据。
+        # 旧记录预览也不授予执行能力，真正 queue 只能传已保存的模式。
+        self._execution_mode, self._mode_pending = mode, mode_pending
         self.state = None
+        self.tool_discovery = None
         self.handlers = {}
+        self.admitted_tool_names = frozenset()
         self.declaration = DeclareContractTool(self)
         self.self_state = ConversationStateTool(self)
-        from .work_planning import WorkPlanTool
+        from .work_planning import LinkPriorRequestTool, WorkPlanTool
         self.work_plan = WorkPlanTool(self)
+        self.prior_request = LinkPriorRequestTool(self)
         from .work_context import WorkContextTool
         self.work_context = WorkContextTool(self)
+
+    @property
+    def reply_delivery(self):
+        return self._execution_mode is not None and self._execution_mode.reply_delivery
 
     def current(self, context, *, read_only=False):
         if conversation_turn(context) is not self or not self.grant.still_authorized():
@@ -91,14 +105,24 @@ class ConversationTurn:
         if (getattr(bound, 'requester', '') != self.scope.requester or getattr(bound, 'session', '') != self.scope.session
                 or getattr(bound, 'requests', ()) != requests):
             raise AgentBoundaryError('conversation_binding_changed')
+        try:
+            saved = saved_execution_mode(task)
+        except ExecutionModeError as exc:
+            raise AgentBoundaryError(str(exc)) from exc
+        # 预览仅供恢复的只读资格核对；执行/工具路径必须匹配同一任务原件。
+        if (self._execution_mode is None or (self._mode_pending and (not read_only or saved is not None))
+                or (not self._mode_pending and saved != self._execution_mode)):
+            raise AgentBoundaryError('execution_mode_binding_changed')
         fresh = self.service._grant(self.scope, task, 'inspect')
         if fresh.authorization_ref != self.grant.authorization_ref:
             raise AgentBoundaryError('conversation_authorization_changed')
         return task, fresh
 
-    def attach(self, state, handlers):
+    def attach(self, state, handlers, admitted_tool_names):
         self.current(state.context)
         self.state, self.handlers = state, handlers
+        # 能力视图与执行器共用装配后的目录，包含宿主合法注入的控制和材料工具。
+        self.admitted_tool_names = frozenset(admitted_tool_names)
 
     def adopt(self, proposal):
         """在Service锁内校验并落盘，再更新同一循环；无新的模型或预算。"""
@@ -108,7 +132,7 @@ class ConversationTurn:
             from .reply_delivery import save_advisory
             return save_advisory(self, proposal)
         context = self.state.context
-        from shinku.qq.task_contracts import validate_task_effects, task_target_coverage_gaps, task_effect_catalog
+        from shinku.agent_runtime.task_contracts import validate_task_effects, task_target_coverage_gaps, task_effect_catalog
         from shinku.agent.loop import AgentDecision
         with self.service._lock:
             current, fresh = self.current(context)
@@ -144,12 +168,36 @@ class ConversationTurn:
             self.state.history_answer.configure(context)
         return contract
 
-    def tool_host(self, original, allowed, policy):
+    def tool_host(self, original, allowed, policy, *, recovery_review=False):
         handlers = {n: ConversationHandler(h, self) for n, h in original.registry.view().items()}
         allowed = set(allowed)
         risks = dict(policy.risk_by_tool)
         internal = [self.declaration, self.self_state, self.work_plan, self.work_context]
-        if getattr(self.service.executor.profile.runtime, 'context_awareness_enabled', False) is True:
+        family = getattr(self.service, 'subagents', None)
+        if family is not None and self.reply_delivery:
+            internal.extend(family.tools(self))
+        self.tool_discovery = None
+        if self.reply_delivery and self.grant.tool_context.get('angelos_tool_discovery') is True:
+            from shinku.angelos.tool_discovery import DiscoverTools
+            discovery = DiscoverTools(self, {n for n in allowed if policy.accepts(n)})
+            if discovery.groups and self.grant.policy.accepts(discovery.tool_type):
+                self.tool_discovery = discovery
+                internal.append(discovery)
+            elif recovery_review and discovery.tool_type not in handlers:
+                # 恢复审查仍需识别旧导航回执；只在审查视图注册，不恢复调用许可。
+                handlers[discovery.tool_type] = discovery
+        if self.reply_delivery and self.grant.policy.accepts(self.work_plan.tool_type):
+            internal.append(self.prior_request)
+        if self.reply_delivery and self.scope.session.startswith('angelos:'):
+            from shinku.angelos.task_checkpoint import RequestTaskExtension
+            if 'workspace_read_lines' in self.grant.allowed_tools:
+                internal.append(RequestTaskExtension(self))
+            from shinku.angelos.task_closeout import PrepareTaskCloseout, available
+            if available(self):
+                if 'private_shell' in handlers and 'private_shell' in allowed:
+                    handlers['private_shell'] = RegisteredShellHandler(original.registry.view()['private_shell'], self)
+                internal.append(PrepareTaskCloseout(self))
+        if getattr(self.execution_runtime, 'context_awareness_enabled', False) is True:
             from .context_tools import ContextCompactionTool
             internal.append(ContextCompactionTool(self))
         for tool in internal:
@@ -201,6 +249,14 @@ class ConversationHandler:
     def __getattr__(self, key):
         return getattr(self.handler, key)
 
+    @property
+    def agent_observation_receipt_fields(self):
+        fields = getattr(self.handler, 'agent_observation_receipt_fields', ())
+        if self.handler.tool_type == 'private_shell' and self.turn.reply_delivery:
+            # 终态也可能尚有输出待取；供重复轮询诊断读取，不能只保留退出码。
+            return (*fields, 'closeout_check', 'reused_check', 'executed', 'has_more', 'output_truncated')
+        return fields
+
     def execute(self, *, call, context):
         try:
             task, fresh = self.turn.current(context)
@@ -214,7 +270,54 @@ class ConversationHandler:
             return {'status': 'blocked', 'code': exc.code, 'followup_context':
                 '该操作未执行：' + exc.code + '。依据宿主错误处理；权限不足时说明具体限制。',
                 'state_updates': {'executed': False, 'information_gap': exc.code}}
+        if self.turn.reply_delivery and self.turn.scope.session.startswith('angelos:'):
+            from shinku.angelos.task_closeout import APPLY, PREVIEW, SHELL, active_plan, call_shell, evaluate_call, refused
+            if name == SHELL and 'check' in call:
+                # 名称入口在派发点重新核对登记；失效时不落入普通 shell。
+                return call_shell(self.handler, self.turn, task, context, call)
+            if name in {SHELL, PREVIEW, APPLY} and active_plan(task, context):
+                if name == SHELL:
+                    return call_shell(self.handler, self.turn, task, context, call)
+                from shinku.tools.invocation import legacy_tool_call_to_invocation
+                reason, _ = evaluate_call(self.turn, task, context, legacy_tool_call_to_invocation(call))
+                if reason:
+                    return refused(name, reason)
+        if (name == 'private_shell' and self.turn.scope.session.startswith('angelos:')
+                and call.get('action', 'start') == 'start' and not call.get('cwd')):
+            # 普通命令从本次授权绑定的项目启动。按名验收已在上面核对并使用登记目录。
+            binding = fresh.tool_context.get('angelos_workspace_binding')
+            if binding:
+                call = {**call, 'cwd': binding['root']}
         return self.handler.execute(call=call, context=context)
+
+
+class RegisteredShellHandler(ConversationHandler):
+    """在原 shell 工具增加按名验收参数，保留其原生工具身份、预算与进程轮询。"""
+    def tool_metadata(self):
+        from shinku.angelos.task_closeout import ALL_CHECK_NAMES
+        metadata = copy.copy(self.handler.tool_metadata())
+        schema = metadata.input_schema
+        properties = dict(schema.get('properties', {}))
+        # 在首次命令前就说明退出码边界；不改执行器的默认 shell 语义。
+        if 'command' in properties:
+            command = properties['command']
+            properties['command'] = {**command, 'description': command.get('description', '') +
+                ' 构建/测试关键步骤与后续诊断应分开执行，或显式传播关键步骤和管道的失败退出码。'
+                'Linux Bash 可按命令需要使用 set -e 与 set -o pipefail；Windows 需检查原生命令的 $LASTEXITCODE。'
+                '末尾打印成功、列出文件或外层退出码0，均不能替代逐项验收。'}
+        if 'cursor' in properties:
+            properties['cursor'] = {**properties['cursor'], 'description':
+                'poll 使用本 session_id 最近回执的 cursor；终态且 has_more=false 后停止轮询，勿退回初始游标。'}
+        metadata.input_schema = {**schema, 'properties': {**properties, 'check': {
+            'type': 'string', 'enum': list(ALL_CHECK_NAMES), 'description': '启动登记验收时仅提交 check。'}}}
+        return metadata
+
+    def normalize_call(self, call):
+        if 'check' not in call:
+            return self.handler.normalize_call(call)
+        from shinku.angelos.task_closeout import named_check
+        args = {k: v for k, v in call.items() if k not in {'type', 'confirm'} and not k.startswith('_tool_')}
+        return args if call.get('confirm', True) is True and named_check(args) else None
 
 
 class DeclareContractTool:
@@ -265,13 +368,21 @@ class ConversationStateTool(SelfStateTool):
         super().__init__()
         self.turn = turn
 
+    def tool_metadata(self):
+        metadata = super().tool_metadata()
+        metadata.description = ('只读查看本次Angelos任务的模型与工具。scope=runtime可查看实际执行路径、'
+            '提示词分支、装配字节限制、工作token预算及加载源码位置；不返回提示词正文或密钥。')
+        return metadata
+
     def _read_snapshot(self, context, *, fresh=False):
         task, grant = self.turn.current(context)
         if not grant.policy.accepts(self.tool_type):
             raise AgentBoundaryError('conversation_state_not_authorized')
         registered = sorted(self.turn.handlers)
-        names = sorted(n for n in registered if grant.policy.accepts(n)
-            and (n in grant.allowed_tools or n in {'read_self_state', 'declare_task_contract', 'update_work_plan', 'read_work_context', 'task_material_read', 'request_context_compaction'}))
+        admitted = self.turn.admitted_tool_names
+        controls = admitted - self.turn.grant.allowed_tools
+        names = [n for n in registered if n in admitted and grant.policy.accepts(n)
+                 and (n in grant.allowed_tools or n in controls)]
         # 仅投影宿主已记录的调用状态，不暴露参数/正文，不把调用成功升级为业务健康。
         calls = task.get('tool_calls', [])
         observations = [{'name': row.get('name'), 'status': row.get('status', 'unknown'),
@@ -305,8 +416,11 @@ class ConversationStateTool(SelfStateTool):
             except PermissionError:
                 continue
             workspaces.setdefault(str(handler.access.root), []).append(name)
-        model = getattr(getattr(self.turn.service.executor.profile.runtime, 'chat', None), 'model', '')
-        return {'runtime': {'model': str(model)}, 'agent': {'name': 'Angelos', 'mode': 'single_execution_loop'},
+        from .execution_path import path_snapshot
+        route = path_snapshot(context)
+        # 会话可选择不同模型；以本次执行器的冻结路径为准，不能读取基础executor默认。
+        return {'runtime': {'model': route.get('model', ''), 'execution_path': route},
+            'agent': {'name': 'Angelos', 'mode': 'single_execution_loop'},
             'tools': {'available_names': names, 'available_count': len(names),
                 'registered_names': registered, 'registered_count': len(registered),
                 'not_allowed_names': sorted(set(registered) - set(names)),

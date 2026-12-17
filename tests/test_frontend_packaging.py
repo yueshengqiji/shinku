@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -38,6 +39,10 @@ def test_wheel_has_frontend_and_serves_it_outside_checkout(tmp_path):
     with zipfile.ZipFile(wheel) as archive:
         assert all(f"shinku/_frontend/control-center/{name}" in archive.namelist()
                    for name in ("index.html", "app.css", "app.js"))
+        # 验证真正 HTML 的依赖闭包和源码字节，不让源码目录掩盖缺失/过时的发布资源。
+        html = (ROOT / "frontend/angelos/index.html").read_text()
+        for name in ["index.html", *re.findall(r'(?:src|href)="/angelos/assets/([^"?]+)', html)]:
+            assert archive.read("shinku/_frontend/angelos/" + name) == (ROOT / "frontend/angelos" / name).read_bytes()
         archive.extractall(installed)
     environment = {key: value for key, value in environment.items() if not key.startswith(("SHINKU_", "LLM_"))}
     environment["PYTHONPATH"] = str(installed)
@@ -64,7 +69,9 @@ with tempfile.TemporaryDirectory() as d:
             # 以真正 HTML 的资源引用验证发布包，避免新增脚本只在源码检出可用。
             html = agent_client.get("/angelos").text
             for asset in re.findall(r'(?:src|href)="(/angelos/assets/[^"?]+)', html):
-                assert agent_client.get(asset).status_code == 200, asset
+                response = agent_client.get(asset)
+                assert response.status_code == 200, asset
+                assert response.content == (angelos_root()/asset.rsplit('/',1)[-1]).read_bytes(), asset
         print(json.dumps({"module": shinku.__file__, "root": str(control_center_root()), "responses": result}))
 '''
     process = subprocess.run([sys.executable, "-B", "-c", script], cwd=tmp_path,

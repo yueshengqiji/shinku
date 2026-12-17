@@ -14,27 +14,37 @@ window.AngelosActivity={
     return live;
   },
   create({api,changed,layout=()=>{},connect=url=>new EventSource(url),visible=()=>!document.hidden,log=null}){
-    let cid='',generation=0,source=null,target='',turns=[],snapshots=new Map(),pending='',deferred=false,followLatest=true;
+    let cid='',generation=0,source=null,target='',turns=[],snapshots=new Map(),pending='',deferred=false,followLatest=true,summary=null;
+    let streamInterrupted=false;
     const $=id=>document.getElementById(id),esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     const labels={ok:'已取得回执',error:'执行报错',blocked:'被阻止',not_executed:'未执行',pending_receipt:'等待回执',unknown:'结果待确认'};
     function disconnect(){if(source){source.close();source=null}}
     function accept(value,version){
       if(version!==generation||value?.conversationId!==cid||!value.turnId)return;
-      snapshots.set(value.turnId,value);while(snapshots.size>32)snapshots.delete(snapshots.keys().next().value);
+      const previous=snapshots.get(value.turnId);
+      const choose=window.AngelosPresentation?.newer;
+      if(choose&&previous?.presentation&&value.presentation&&choose(previous.presentation,value.presentation)===previous.presentation)return;
+      snapshots.set(value.turnId,{...value,confirmedAt:value.progress?.snapshot?new Date().toLocaleTimeString():null});while(snapshots.size>32)snapshots.delete(snapshots.keys().next().value);
       if(value.turnId===target)render();changed();
     }
     function watch(){
-      if(source||!cid||!turns.some(t=>['preparing','submitting','executing'].includes(t.stage))||!visible())return;
+      if(source||!cid||!(summary?summary.busy:turns.some(t=>['preparing','submitting','executing'].includes(t.stage)))||!visible())return;
       const version=generation;
       let stream;
       try{stream=source=connect('/angelos/api/conversations/'+encodeURIComponent(cid)+'/activity')}
       catch(_){$('tools-note').textContent='实时连接不可用，仍可刷新查看记录。';return}
       stream.onmessage=e=>{
         if(version!==generation||source!==stream)return;
-        try{const value=JSON.parse(e.data);accept(value,version);if(value.active===false)disconnect()}
+        try{const value=JSON.parse(e.data);streamInterrupted=false;accept(value,version);if(value.active===false)disconnect()}
         catch(_){$('tools-note').textContent='实时快照无法读取，保留上次记录。'}
       };
-      stream.onerror=()=>{if(version===generation&&source===stream)$('tools-note').textContent='实时连接暂时中断，保留上次记录，正在重新连接。'};
+      stream.onerror=()=>{
+        if(version!==generation||source!==stream)return;
+        streamInterrupted=true;
+        const saved=snapshots.get(target);
+        const detail=saved?.confirmedAt?' 上次确认 '+saved.confirmedAt+' · '+saved.progress.snapshot.ledger_status:'';
+        $('tools-note').textContent='实时连接暂时中断，保留上次记录，正在重新连接。'+detail;changed();
+      };
       stream.addEventListener('unavailable',()=>{if(version===generation&&source===stream){disconnect();$('tools-note').textContent='实时快照暂不可读，等待下一次连接。'}});
       stream.addEventListener('rotate',()=>{if(version===generation&&source===stream){disconnect();watch()}});
     }
@@ -65,8 +75,7 @@ window.AngelosActivity={
           continue;
         }
         const article=document.createElement('article');article.className='tool-call';article.dataset.call=id;
-        const i=rows.indexOf(r);
-        article.innerHTML=`<div class="tool-call-head"><strong>${esc(r.name||'未知工具')}</strong><span data-state="${esc(r.status)}">${esc(labels[r.status]||'结果待确认')}</span></div><small>调用 ${i+1} · ${esc(id)}</small><div class="tool-call-actions"><button type="button" data-log="${esc(id)}">查看完整日志</button></div><details data-field="arguments"><summary>参数</summary><pre>${esc(JSON.stringify(r.arguments??{},null,2))}</pre></details><details data-field="result"><summary>结果与错误</summary><pre>${esc(JSON.stringify({result:r.result,error:r.error},null,2))}</pre></details>`;
+        article.innerHTML=`<div class="tool-call-head"><strong>${esc(r.name||'未知工具')}</strong><span data-state="${esc(r.status)}">${esc(labels[r.status]||'结果待确认')}</span></div><small>${esc(id)}</small><div class="tool-call-actions"><button type="button" data-log="${esc(id)}">查看完整日志</button></div><details data-field="arguments"><summary>参数</summary><pre>${esc(JSON.stringify(r.arguments??{},null,2))}</pre></details><details data-field="result"><summary>结果与错误</summary><pre>${esc(JSON.stringify({result:r.result,error:r.error},null,2))}</pre></details>`;
         list.appendChild(article);added++;
       }
       if(added)list.dataset.rendered=null;
@@ -78,13 +87,13 @@ window.AngelosActivity={
       $('tools-count').textContent=!target?'0':!value||!value.available?'—':(value.total||0)+(value.rows||[]).filter(r=>r.status==='pending_receipt').length;
       if(!value){$('tools-note').textContent=target?'正在读取本轮工具记录…':'选择一轮对话查看工具调用。';list.textContent='选择一轮对话查看工具调用。';list.dataset.rendered='';return}
       $('tools-note').textContent=!value.available?'本轮工具记录暂不可读。':
-        `第 ${value.attempt??'—'} 次尝试 · ${value.total||0} 条执行回执`+
-        (value.omitted?` · 另有 ${value.omitted} 条未展开`:'')+
+        `执行回执列表`+
+        (value.omitted?` · 较早记录已收拢`:'')+
         (value.information?.status==='truncated'?' · 长参数或结果已节选，原账本保留。':'');
       // 增量路径：同一轮次收到新快照时，不重建整张列表，只追加新调用并更新状态。
       if(incremental(value))return;
       const json=v=>esc(JSON.stringify(v??{},null,2));
-      const html=(value.rows||[]).map((r,i)=>`<article class="tool-call" data-call="${esc(r.id)}"><div class="tool-call-head"><strong>${esc(r.name||'未知工具')}</strong><span data-state="${esc(r.status)}">${esc(labels[r.status]||'结果待确认')}</span></div><small>调用 ${i+1} · ${esc(r.id)}</small><div class="tool-call-actions"><button type="button" data-log="${esc(r.id)}">查看完整日志</button></div><details data-field="arguments"><summary>参数</summary><pre>${json(r.arguments)}</pre></details><details data-field="result"><summary>结果与错误</summary><pre>${json({result:r.result,error:r.error})}</pre></details></article>`).join('')||'<p class="tools-empty">本轮尚无工具调用。</p>';
+      const html=(value.rows||[]).map((r)=>`<article class="tool-call" data-call="${esc(r.id)}"><div class="tool-call-head"><strong>${esc(r.name||'未知工具')}</strong><span data-state="${esc(r.status)}">${esc(labels[r.status]||'结果待确认')}</span></div><small>${esc(r.id)}</small><div class="tool-call-actions"><button type="button" data-log="${esc(r.id)}">查看完整日志</button></div><details data-field="arguments"><summary>参数</summary><pre>${json(r.arguments)}</pre></details><details data-field="result"><summary>结果与错误</summary><pre>${json({result:r.result,error:r.error})}</pre></details></article>`).join('')||'<p class="tools-empty">本轮尚无工具调用。</p>';
       if(list.dataset.rendered===html)return;
       const opened=new Set([...list.querySelectorAll('details[open]')].map(n=>n.closest('[data-call]').dataset.call+':'+n.dataset.field));
       const top=list.scrollTop,atEnd=list.scrollHeight-top-list.clientHeight<60;
@@ -105,7 +114,7 @@ window.AngelosActivity={
     window.addEventListener('resize',fit);
     $('tools-button').addEventListener('click',()=>open($('tools-panel').hidden));
     $('tools-close').addEventListener('click',()=>open(false));
-    $('tools-turn').addEventListener('change',()=>{target=$('tools-turn').value;followLatest=target===turns.at(-1)?.id;render();void load()});
+    $('tools-turn').addEventListener('change',()=>{target=$('tools-turn').value;followLatest=target===(summary?.latest||turns.at(-1)?.id);render();void load()});
     // 点击“查看完整日志”打开日志面板；只切换展示，不重新请求任务或触发执行。
     $('tool-calls').addEventListener('click',event=>{
       const button=event.target.closest('[data-log]');if(!button||!log)return;
@@ -118,25 +127,34 @@ window.AngelosActivity={
     document.addEventListener('visibilitychange',()=>{if(!visible())disconnect();else watch()});
     const timestamp=rows=>Math.max(0,...(rows||[]).map(r=>r.updated||r.created||0));
     return {
-      select(id,items){
-        if(cid!==id){
-          disconnect();generation++;cid=id;snapshots.clear();target='';pending='';followLatest=true;deferred=false;
+      select(id,items,metadata=null){
+        if(cid!==id||summary?.epoch!==metadata?.epoch){
+          disconnect();generation++;cid=id;streamInterrupted=false;snapshots.clear();target='';pending='';followLatest=true;deferred=false;
           // 选区只冻结当前会话；换会话立即移除旧节点，避免把上一会话的回执留在新会话中。
           $('tool-calls').textContent='选择一轮对话查看工具调用。';$('tool-calls').dataset.rendered='';
           $('tools-note').textContent='选择一轮对话查看工具调用。';$('tools-count').textContent='0';
         }
-        turns=items||[];
-        if(followLatest||!turns.some(t=>t.id===target))target=turns.at(-1)?.id||'';
-        const options=turns.map((t,i)=>`<option value="${esc(t.id)}">第 ${i+1} 轮 · ${esc((t.text||'').slice(0,32))}</option>`).join('');
-        if($('tools-turn').dataset.rendered!==options){$('tools-turn').innerHTML=options;$('tools-turn').dataset.rendered=options}
-        $('tools-turn').value=target;
-        if(!turns.some(t=>['preparing','submitting','executing'].includes(t.stage)))disconnect();else watch();
+        summary=metadata;
+        // 分页/筛选不删除手选工具目标；保留该轮引用，日志继续按原 cid/turn 读取。
+        const retained=!followLatest?turns.find(t=>t.id===target):null;
+        turns=[...(items||[])];if(retained&&!turns.some(t=>t.id===target))turns.push(retained);
+        if(followLatest||!target)target=summary?.latest||turns.at(-1)?.id||'';
+        const options=turns.map((t,i)=>`<option value="${esc(t.id)}">${summary?'轮次 '+esc(t.id.slice(-6)):'第 '+(i+1)+' 轮'} · ${esc((t.text||'').slice(0,32))}</option>`).join('');
+        if(document.activeElement!==$('tools-turn')&&$('tools-turn').dataset.rendered!==options){$('tools-turn').innerHTML=options;$('tools-turn').dataset.rendered=options}
+        if(document.activeElement!==$('tools-turn'))$('tools-turn').value=target;
+        if(!(summary?summary.busy:turns.some(t=>['preparing','submitting','executing'].includes(t.stage))))disconnect();else watch();
         // 历史轮次也只读一次，让顶部计数有来源；未取得快照时显示未知，不伪装成零调用。
         if(!snapshots.has(target))void load();render();
       },
+      connectionNote(turn){
+        if(!streamInterrupted || turn.id!==(summary?.latest||turns.at(-1)?.id))return '';
+        const when=snapshots.get(turn.id)?.confirmedAt;
+        return '实时连接中断，正在重连。'+(when?'上次收到快照 '+when:'');
+      },
       reasoning(turn){const value=snapshots.get(turn.id)?.reasoning;return value&&timestamp(value)>=timestamp(turn.reasoning)?value:turn.reasoning},
+      presentation(turn){return window.AngelosPresentation?.newer(turn.presentation,snapshots.get(turn.id)?.presentation)||turn.presentation},
       progress(turn){return window.AngelosActivity.progressFor(turn,snapshots.get(turn.id))},
-      show(turn){target=turn;followLatest=target===turns.at(-1)?.id;$('tools-turn').value=turn;open(true)},
+      show(turn){target=turn;followLatest=target===(summary?.latest||turns.at(-1)?.id);$('tools-turn').value=turn;open(true)},
       // 供日志面板回写展开偏好等展示状态；不触碰任务事实。
       refresh(){render()},
       stop(){disconnect();generation++},

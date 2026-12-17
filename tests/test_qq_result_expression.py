@@ -104,7 +104,8 @@ def test_full_pipeline_execution_expression_delivery_and_read_only_query(tmp_pat
         assert "……结果整理" not in memories[0]["outcome"] and "Execution model report" not in memories[0]["outcome"]
         if delivery == "sent":
             actual = "\n".join(part.text for msg in sent for part in msg.segments if part.kind == "text")
-            assert actual == record["text"]
+            # 气泡边界新增换行，事实正文和标点仍须逐字一致。
+            assert actual.replace("\n", "") == record["text"].replace("\n", "")
             assert record["delivered_content"]["content_complete"]
             assert dialogue and dialogue[0][1]["delivery_metadata"]["execution_result_hash"] == result["result_hash"]
             assert dialogue[0][1]["delivery_metadata"]["expression_is_execution_evidence"] is False

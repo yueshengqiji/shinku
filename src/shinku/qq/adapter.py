@@ -143,6 +143,9 @@ class QQIngressAdapter:
             attention = self.attention_policy.evaluate(
                 message, route, signals=signals, recent=recent, other_focus=other_focus, now=float(at),
             )
+            if message.conversation_type == "group" and route.reason == "qq_poke" and attention.should_schedule:
+                # 复用调度刚读过的同群快照；戳戳本身不进入消息桶，也不改变群话题焦点。
+                message = replace(message, poke_group_lines=tuple(item["rendered"] for item in recent))
             self.autonomous_tracker.observe(message, route, attention, now=float(at))
             self.group_context.enrich(
                 message,
@@ -191,6 +194,13 @@ class QQIngressAdapter:
         with self._ingress_lock:
             self.autonomous_tracker.note_continuation(group_id, recipient_id, now=float(at))
 
+    def note_autonomous_evaluation(self, conversation_id: str, phase: str, *, at: float,
+                                   trace_id: str, requests: int = 0, sent: bool = False) -> str:
+        """模型评估回执与入站准入共用锁；不是成功发送回执，也不建立参与关系。"""
+        with self._ingress_lock:
+            return self.autonomous_tracker.note_evaluation(conversation_id, phase,
+                trace_id=trace_id, now=float(at), requests=requests, sent=sent)
+
     def _record_attention_trace(
         self,
         message: IncomingMessage,
@@ -229,8 +239,8 @@ class QQIngressAdapter:
                 ),
                 topic_state={
                     "reply_message_count": len(message.reply_message_ids),
-                    "group_context_count": len(topic_items),
-                    "group_context_reason": str(topic.get("reason") or "")[:80],
+                    "group_context_count": len(message.poke_group_lines) if message.is_poke else len(topic_items),
+                    "group_context_reason": "qq_poke" if message.poke_group_lines else str(topic.get("reason") or "")[:80],
                     "group_context_focus": bool(topic.get("focus")),
                     "current_at_target_count": len(message.at_targets),
                 },
